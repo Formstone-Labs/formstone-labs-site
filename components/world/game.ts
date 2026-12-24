@@ -14,13 +14,20 @@ import { Bulbs, HOLIDAY, LAMPS, makeMaterials, SignPainter, SKY, uniforms, type 
 import { along, groundHeight } from "./street";
 import { Lamps } from "./lamps";
 import { Post } from "./post";
+import { ROOM } from "./interior";
+import { buildRoom, type Room } from "./roomSets";
 import { BLOCK } from "./thirtyFourth";
 import { World } from "./world";
 
 export type Prompt = { label: string } | null;
 export type GameEvents = {
   onPrompt(prompt: Prompt): void;
-  onVisit(id: string): void;
+  /** Somebody opened a door. Answer with `enter(id)` once the screen is dark. */
+  onEnter(id: string): void;
+  /** Somebody wants out. Answer with `leave()`. */
+  onLeave(): void;
+  /** Somebody sat down to play whatever is in this house. */
+  onPlay(id: string): void;
   onSay(speaker: string, text: string): void;
   onFlamingo(found: number): void;
   onArrive(): void;
@@ -81,7 +88,21 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const post = Post.supported(renderer) ? new Post(renderer, !phone) : null;
   if (!phone) uniforms.uMirror.value = 0.2;
   let drawn = { calls: 0, triangles: 0 };
+  /** The room you are standing in, if you went inside. */
+  let room: Room | null = null;
+  let restoreLight = () => {};
+  /** Where you were on the street, and what has been played so far. */
+  let outside: { id: string; x: number; z: number; heading: number } | null = null;
+  const finished = new Map<string, string[]>();
   const draw = () => {
+    if (room) {
+      room.look(camera.position);
+      room.shine();
+      renderer.shadowMap.needsUpdate = true;
+      if (post) drawn = post.render(room.scene, camera);
+      else renderer.render(room.scene, camera);
+      return;
+    }
     const { x, z } = camera.position;
     const ahead = camera.getWorldDirection(new THREE.Vector3());
     lamps.update(x + ahead.x * 9, z + ahead.z * 9, uniforms.uWave.value);
@@ -95,7 +116,8 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   /** Buildings only, for keeping the camera out of them. */
   const walls = new Solids();
   const paved = groundHeight();
-  const heightAt = (x: number, z: number) => groundAt(x, z) + paved(x, z);
+  const heightAt = (x: number, z: number) => (room ? 0 : groundAt(x, z) + paved(x, z));
+  const slope = (x: number, z: number) => (room ? 0 : groundAt(x, z));
   const world = new World(mats, painter, solids, paved, phone ? 34 : 60);
   world.onChange = () => shadeAround(shaded.x, shaded.z, true);
   scene.add(world.group);
@@ -211,14 +233,14 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   };
   const visit = (id: string) => () => {
     sound.play("knock");
-    opts.onVisit(id);
+    opts.onEnter(id);
   };
   /** Which way the ball rolls. */
   const lane0 = { x: Math.sin(DUCKPINS.heading), z: Math.cos(DUCKPINS.heading) };
   const spots: Spot[] = [
     ...[...projects, studio, vacancy].map((p) => {
       const d = doorstep(p.house, 4.4);
-      return { x: d.x, z: d.z, r: 5.4, label: () => (p.id === vacancy.id ? "Read the sign" : `Knock at ${p.name}`), act: visit(p.id) };
+      return { x: d.x, z: d.z, r: 5.4, label: () => (p.id === vacancy.id ? "Try the empty house" : `Go in ${p.name}`), act: visit(p.id) };
     }),
     ...neighbors.map((n) => ({
       x: n.x,
@@ -264,7 +286,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     for (let i = 0; i < n; i++) {
       pos.x += dx / n;
       pos.z += dz / n;
-      solids.resolve(pos, RADIUS);
+      (room ? room.solids : solids).resolve(pos, RADIUS);
     }
   };
   const turnTo = (from: number, to: number, k: number) => from + Math.atan2(Math.sin(to - from), Math.cos(to - from)) * k;
@@ -278,25 +300,26 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   function placeCamera(dt: number, snap = false) {
     const hair = hon.hairHeight;
     focus.set(pos.x, pos.y + 1.62 + hair * 0.35, pos.z);
-    const want = (camera.aspect < 0.8 ? 6.2 : 5) + hair * 0.9;
+    const want = room ? (camera.aspect < 0.8 ? 5.4 : 4.3) + hair * 0.3 : (camera.aspect < 0.8 ? 6.2 : 5) + hair * 0.9;
     let free = want;
-    for (let d = 0.8; d <= want; d += 0.4)
+    // Indoors the near wall just isn't drawn, so the camera can stand behind it.
+    if (!room) for (let d = 0.8; d <= want; d += 0.4)
       if (walls.hits(pos.x - Math.sin(yaw) * Math.cos(pitch) * d, pos.z - Math.cos(yaw) * Math.cos(pitch) * d, 0.35)) {
         free = Math.max(1.6, d - 0.6);
         break;
       }
     // Nor with a telephone pole against the lens.
-    if (solids.occupied(pos.x - Math.sin(yaw) * free, pos.z - Math.cos(yaw) * free, 0.7) && pitch < 0.35) free = Math.max(1.6, free - 1.7);
+    if (!room && solids.occupied(pos.x - Math.sin(yaw) * free, pos.z - Math.cos(yaw) * free, 0.7) && pitch < 0.35) free = Math.max(1.6, free - 1.7);
     reach = snap || free < reach ? free : reach + (free - reach) * Math.min(1, dt * 3);
-    eye.set(focus.x - Math.sin(yaw) * Math.cos(pitch) * reach, focus.y + Math.sin(pitch) * reach + 0.5, focus.z - Math.cos(yaw) * Math.cos(pitch) * reach);
-    eye.y = Math.max(eye.y, groundAt(eye.x, eye.z) + 0.55);
+    eye.set(focus.x - Math.sin(yaw) * Math.cos(pitch) * reach, focus.y + Math.sin(pitch) * reach + (room ? 0.25 : 0.5), focus.z - Math.cos(yaw) * Math.cos(pitch) * reach);
+    eye.y = Math.max(eye.y, slope(eye.x, eye.z) + 0.55);
     const ahead = 3;
     focus.x += Math.sin(yaw) * ahead;
     focus.z += Math.cos(yaw) * ahead;
     // Look up a hill or down it.
-    focus.y += 0.35 + THREE.MathUtils.clamp(groundAt(pos.x + Math.sin(yaw) * 5, pos.z + Math.cos(yaw) * 5) - groundAt(pos.x, pos.z), -1, 1) * 0.55;
+    focus.y += (room ? (camera.aspect < 0.8 ? -1 : -0.4) : 0.35) + THREE.MathUtils.clamp(slope(pos.x + Math.sin(yaw) * 5, pos.z + Math.cos(yaw) * 5) - slope(pos.x, pos.z), -1, 1) * 0.55;
     // Over the shoulder, so the hair is not in front of whoever you walk up to.
-    const shoulder = Math.min(0.85, reach * 0.16);
+    const shoulder = room && camera.aspect >= 0.8 ? 1.15 : Math.min(0.85, reach * 0.16);
     for (const v of [eye, focus]) {
       v.x -= Math.cos(yaw) * shoulder;
       v.z += Math.sin(yaw) * shoulder;
@@ -334,7 +357,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       target = null;
       // yaw 0 looks along +z, where screen-right is -x.
       heading = turnTo(heading, yaw - Math.atan2(fx, fy), Math.min(1, dt * 11));
-      want = keys.has("ShiftLeft") || keys.has("ShiftRight") || push > 0.96 && Math.hypot(stick.x, stick.y) > 0.96 ? RUN : WALK * push;
+      want = room ? 2.9 * push : keys.has("ShiftLeft") || keys.has("ShiftRight") || push > 0.96 && Math.hypot(stick.x, stick.y) > 0.96 ? RUN : WALK * push;
       // The camera drifts round to follow, unless someone is steering it.
       if (look.idle > 1.2 && fy > -0.3) yaw = turnTo(yaw, heading, Math.min(1, dt * 1.5));
     } else if (free && target) {
@@ -344,7 +367,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       else {
         heading = turnTo(heading, Math.atan2(dx, dz), Math.min(1, dt * 11));
         if (look.idle > 1.2) yaw = turnTo(yaw, heading, Math.min(1, dt * 1.2));
-        want = WALK * 1.15;
+        want = room ? 2.7 : WALK * 1.15;
       }
     }
     speed += (want - speed) * Math.min(1, dt * 10);
@@ -372,6 +395,61 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     hon.animate(dt, speed / WALK, playing && intro < 1);
     crown.rotation.y = t;
 
+    if (room) indoors(room, t, dt);
+    else outdoors(t, dt, free);
+
+    // What can I do here?
+    let best: Spot | null = null;
+    if (free || bowling) {
+      let bd = Infinity;
+      for (const s of room ? room.spots : spots) {
+        const d = Math.hypot(s.x - pos.x, s.z - pos.z) / s.r;
+        if (d < 1 && d < bd) {
+          bd = d;
+          best = s;
+        }
+      }
+    }
+    const label = best?.label() ?? "";
+    if (best !== current || label !== currentLabel) {
+      current = best;
+      currentLabel = label;
+      opts.onPrompt(label ? { label } : null);
+    }
+
+    placeCamera(dt);
+    if (!playing || intro < 1) {
+      if (playing) {
+        intro = Math.min(1, intro + dt / (opts.reducedMotion ? 0.01 : 4.2));
+        if (intro === 1) opts.onArrive();
+      }
+      const k = THREE.MathUtils.smootherstep(intro, 0.18, 1);
+      const sway = opts.reducedMotion ? 0 : Math.sin(t * 0.25) * 0.5 * (1 - k);
+      camera.position.lerpVectors(overlook.eye, eye, k);
+      camera.position.z += sway;
+      lookAt.lerpVectors(overlook.at, focus, k);
+    } else {
+      camera.position.copy(eye);
+      lookAt.copy(focus);
+    }
+    camera.lookAt(lookAt);
+    heavens.position.copy(camera.position);
+    if (!room) shadeAround(playing ? pos.x : START.x + 20, playing ? pos.z : START.z);
+  }
+
+  function indoors(here: Room, t: number, dt: number) {
+    for (const p of here.people) {
+      // They turn to look at you.
+      const d = Math.hypot(pos.x - p.x, pos.z - p.z);
+      if (d < 2.2) p.figure.group.rotation.y = turnTo(p.figure.group.rotation.y, Math.atan2(pos.x - p.x, pos.z - p.z), Math.min(1, dt * 4));
+      p.figure.animate(dt, 0);
+    }
+    for (const tick of here.ticks) tick(t, dt);
+    if (look.idle > 2.5) pitch += (0.1 - pitch) * Math.min(1, dt);
+    sound.distance(26);
+  }
+
+  function outdoors(t: number, dt: number, free: boolean) {
     for (const n of neighbors) {
       const d = Math.hypot(pos.x - n.x, pos.z - n.z);
       n.figure.group.visible = d < 75;
@@ -448,44 +526,6 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     else if (pitch < 0.1 && look.idle > 1.5) pitch += (0.2 - pitch) * Math.min(1, dt * 1.5);
     const here = to34th(pos.x, pos.z);
     sound.distance(Math.hypot(Math.max(0, Math.abs(here.along) - 55), Math.max(0, Math.abs(here.across) - 10)));
-
-    // What can I do here?
-    let best: Spot | null = null;
-    if (free || bowling) {
-      let bd = Infinity;
-      for (const s of spots) {
-        const d = Math.hypot(s.x - pos.x, s.z - pos.z) / s.r;
-        if (d < 1 && d < bd) {
-          bd = d;
-          best = s;
-        }
-      }
-    }
-    const label = best?.label() ?? "";
-    if (best !== current || label !== currentLabel) {
-      current = best;
-      currentLabel = label;
-      opts.onPrompt(label ? { label } : null);
-    }
-
-    placeCamera(dt);
-    if (!playing || intro < 1) {
-      if (playing) {
-        intro = Math.min(1, intro + dt / (opts.reducedMotion ? 0.01 : 4.2));
-        if (intro === 1) opts.onArrive();
-      }
-      const k = THREE.MathUtils.smootherstep(intro, 0.18, 1);
-      const sway = opts.reducedMotion ? 0 : Math.sin(t * 0.25) * 0.5 * (1 - k);
-      camera.position.lerpVectors(overlook.eye, eye, k);
-      camera.position.z += sway;
-      lookAt.lerpVectors(overlook.at, focus, k);
-    } else {
-      camera.position.copy(eye);
-      lookAt.copy(focus);
-    }
-    camera.lookAt(lookAt);
-    heavens.position.copy(camera.position);
-    shadeAround(playing ? pos.x : START.x + 20, playing ? pos.z : START.z);
   }
 
   function crownHair() {
@@ -523,7 +563,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     last = now;
     if (manual) return;
     step(Math.min(gap, 0.05));
-    const building = world.update(playing ? pos.x : START.x, playing ? pos.z : START.z);
+    const building = !room && world.update(playing ? pos.x : START.x, playing ? pos.z : START.z);
     draw();
     if (gap > 0.4 || building || !playing) {
       Object.assign(watch, { settle: 0, frames: 0, time: 0 });
@@ -631,7 +671,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     let hit: THREE.Vector3 | null = null;
     for (let d = 1; d < 90 && !hit; d += 0.4) {
       const q = ray.ray.at(d, new THREE.Vector3());
-      if (q.y < groundAt(q.x, q.z) + 0.1) hit = q;
+      if (q.y < slope(q.x, q.z) + 0.1) hit = q;
     }
     const p = hit ?? ray.ray.at(20, new THREE.Vector3());
     const dx = p.x - pos.x;
@@ -649,7 +689,32 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     frame(t);
   });
 
+  const arriveNow = () => {
+    intro = 1;
+    wave = 400;
+    uniforms.uWave.value = wave;
+    opts.onArrive();
+  };
+  const place = (x: number, z: number, h: number) => {
+    pos.set(x, heightAt(x, z), z);
+    heading = yaw = h;
+    pitch = room ? 0.1 : 0.2;
+    speed = 0;
+    target = null;
+    stick.x = stick.y = 0;
+    keys.clear();
+    placeCamera(0, true);
+  };
+  const stepOut = () => {
+    if (!room) return;
+    restoreLight();
+    scene.add(hon.group);
+    room.dispose();
+    room = null;
+    shadeAround(shaded.x, shaded.z, true);
+  };
   const teleport = (x: number, z: number, h: number) => {
+    stepOut();
     const spot = openSpot(solids, x, z);
     pos.set(spot.x, heightAt(spot.x, spot.z), spot.z);
     world.update(pos.x, pos.z, true);
@@ -679,18 +744,50 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     },
     setSound: (on: boolean) => sound.set(on),
     leaveLane,
+    /** Through a front door. False if nobody has furnished that house yet. */
+    enter(id: string) {
+      const home = [...projects, studio, vacancy].find((p) => p.id === id);
+      if (!home) return false;
+      if (bowling) leaveLane();
+      stepOut();
+      const next = buildRoom(id, mats, opts.fonts, aniso, phone, finished.get(id), {
+        play: opts.onPlay,
+        say: opts.onSay,
+        leave: opts.onLeave,
+        still: opts.reducedMotion,
+      });
+      if (!next) return false;
+      if (intro < 1) arriveNow();
+      outside = { id, ...doorstep(home.house, 5.6) };
+      room = next;
+      restoreLight = room.enter();
+      room.scene.add(hon.group);
+      place(-1.2, ROOM.z1 - 1.5, Math.PI);
+      return true;
+    },
+    /** Back out to the sidewalk. */
+    leave() {
+      if (!room || !outside) return;
+      const { x, z, heading: h } = outside;
+      stepOut();
+      teleport(x, z, h);
+    },
+    /** The game in this house is over: let the room show it. */
+    finish(id: string, result: string[] = []) {
+      finished.set(id, result);
+      if (room && outside?.id === id) {
+        room.onFinish(result, false);
+        sound.play("all");
+      }
+    },
+    inside: () => (room ? outside!.id : null),
     travel(id: string) {
       const s = STOPS.find((q) => q.id === id);
       if (!s) return;
-      if (intro < 1) {
-        intro = 1;
-        wave = 400;
-        uniforms.uWave.value = wave;
-        opts.onArrive();
-      }
+      if (intro < 1) arriveNow();
       teleport(s.x, s.z, s.heading);
     },
-    where: () => ({ x: pos.x, z: pos.z, heading }),
+    where: () => (room && outside ? { x: outside.x, z: outside.z, heading: outside.heading } : { x: pos.x, z: pos.z, heading }),
     flamingosLeft: () => flamingos.filter((f) => !f.found).map((f) => ({ x: f.x, z: f.z })),
     /** For tests: stop the clock, then advance it by hand. */
     debug: {
@@ -700,6 +797,8 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
         if (show) draw();
       },
       teleport,
+      place,
+      room: () => room,
       solids,
       flamingos,
       neighbors,
@@ -781,6 +880,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       cancelAnimationFrame(raf);
       cleanup.abort();
       sound.dispose();
+      stepOut();
       scene.traverse((o) => {
         if (o instanceof THREE.Mesh || o instanceof THREE.Points) {
           o.geometry.dispose();

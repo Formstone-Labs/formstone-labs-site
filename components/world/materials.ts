@@ -113,10 +113,12 @@ type Finish = {
   sparkle?: boolean;
   /** Furrowed, with snow lying along the tops of the branches. */
   bark?: boolean;
+  /** Waxed, from 0 to 1: how much of the room shows in it. */
+  polish?: number;
 };
 
 /** Lambert, plus the painted light, contact shading and a rim for people. */
-export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color, shine = [14, 0.1], worn, gloss, sparkle, bark }: Finish = {}) {
+export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color, shine = [14, 0.1], worn, gloss, sparkle, bark, polish }: Finish = {}) {
   const m = new THREE.MeshLambertMaterial({ vertexColors: true, ...(map && { map }), ...(normalMap && { normalMap }), ...(color && { color }) });
   if (normalMap) m.normalScale.setScalar(relief);
   m.defines = { LAMPS, SHARP: shine[0].toFixed(1), STRONG: shine[1].toFixed(3) };
@@ -126,6 +128,7 @@ export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color, 
   if (bark) m.defines.BARK = "";
   if (ground) m.defines.GROUND = "";
   if (road) m.defines.ROAD = "";
+  if (polish) m.defines.POLISH = polish.toFixed(2);
   if (rim) m.defines.RIM = rim.toFixed(2);
   m.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
@@ -247,6 +250,9 @@ export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color, 
       .replace(
         "#include <dithering_fragment>",
         `#include <dithering_fragment>
+        #ifdef POLISH
+          gl_FragColor.a = 1.0 - POLISH;
+        #endif
         #ifdef ROAD
           // How wet it is goes in the alpha channel, for the reflections in post.ts.
           gl_FragColor.a = 1.0 - (.42 + .58 * puddle) * smoothstep(70.0, 30.0, distance(cameraPosition, vAt));
@@ -565,21 +571,21 @@ export class SignPainter {
   private bottom = 0;
   private painted = new Map<string, [number, number, number, number]>();
   private t?: THREE.CanvasTexture;
-  static W = 4096;
-  static H = 3328;
 
   constructor(
     readonly fonts: { script: string; sans: string; deco: string; block: string },
     private aniso: number,
+    private W = 4096,
+    private H = 3328,
   ) {
-    this.canvas.width = SignPainter.W;
-    this.canvas.height = SignPainter.H;
+    this.canvas.width = W;
+    this.canvas.height = H;
     this.c = this.canvas.getContext("2d")!;
   }
 
   /** Paints a w×h tile and returns its texture coordinates for Batch.quad. */
   paint(w: number, h: number, draw: (c: CanvasRenderingContext2D, w: number, h: number) => void) {
-    const { W, H } = SignPainter;
+    const { W, H } = this;
     let shelf = this.shelves.find((q) => q.h >= h && q.h < h * 1.3 && q.x + w <= W);
     if (!shelf) {
       if (this.bottom + h > H) throw new Error("Sign texture is full: make some signs smaller");
@@ -633,10 +639,16 @@ export class SignPainter {
     return uv;
   }
 
+  texture() {
+    if (!this.t) {
+      this.t = new THREE.CanvasTexture(this.canvas);
+      this.t.colorSpace = THREE.SRGBColorSpace;
+      this.t.anisotropy = this.aniso;
+    }
+    return this.t;
+  }
   material() {
-    this.t = new THREE.CanvasTexture(this.canvas);
-    this.t.colorSpace = THREE.SRGBColorSpace;
-    this.t.anisotropy = this.aniso;
+    this.texture();
     return new THREE.MeshBasicMaterial({ map: this.t, vertexColors: true });
   }
 }

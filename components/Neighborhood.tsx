@@ -2,9 +2,11 @@
 import Link from "next/link";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { projects, studio, vacancy } from "@/lib/content";
+import { rooms } from "@/lib/rooms";
 import type { Game, Prompt } from "./world/game";
 import { FLAMINGOS } from "./world/flamingos";
 import { Directory } from "./Directory";
+import { games } from "./games";
 import { Sheet } from "./Sheet";
 import { TouchStick } from "./TouchStick";
 
@@ -12,7 +14,7 @@ import { TouchStick } from "./TouchStick";
 const HampdenMap = lazy(() => import("./HampdenMap").then((m) => ({ default: m.HampdenMap })));
 
 type Stage = "loading" | "ready" | "arriving" | "walking" | "unsupported";
-type Open = { kind: "house"; id: string } | { kind: "map" } | { kind: "projects" } | null;
+type Open = { kind: "house" | "play"; id: string } | { kind: "map" } | { kind: "projects" } | null;
 type Speech = { who: string; text: string } | null;
 
 const TOTAL = FLAMINGOS.length;
@@ -30,6 +32,10 @@ export function Neighborhood() {
   const [sound, setSound] = useState(false);
   const [help, setHelp] = useState(false);
   const [fade, setFade] = useState(false);
+  /** The house you're standing in. */
+  const [inside, setInside] = useState<string | null>(null);
+  /** How the game went. The room shows it once the sheet is out of the way. */
+  const outcome = useRef<{ id: string; result?: string[] } | null>(null);
   const [you, setYou] = useState({ x: 0, z: 0, heading: 0 });
 
   useEffect(() => {
@@ -49,9 +55,11 @@ export function Neighborhood() {
         reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
         onPrompt: setPrompt,
         onBowl: setBowling,
-        onVisit: (id) => {
+        onEnter: (id) => enterRef.current(id),
+        onLeave: () => leaveRef.current(),
+        onPlay: (id) => {
           setSpeech(null);
-          setOpen({ kind: "house", id });
+          setOpen({ kind: "play", id });
         },
         onSay: (who, text) => setSpeech({ who, text }),
         onFlamingo: (n) => {
@@ -97,17 +105,36 @@ export function Neighborhood() {
     return () => window.clearTimeout(t);
   }, [help]);
 
-  const close = useCallback(() => setOpen(null), []);
-  const go = (id: string) => {
+  const close = useCallback(() => {
+    setOpen(null);
+    if (outcome.current) game.current?.finish(outcome.current.id, outcome.current.result);
+    outcome.current = null;
+  }, []);
+  /** Goes dark, moves you, and comes back up. */
+  const cut = (move: () => void) => {
     setOpen(null);
     setSpeech(null);
     setHelp(false);
     setFade(true);
     window.setTimeout(() => {
-      game.current?.travel(id);
+      move();
+      setInside(game.current?.inside() ?? null);
       setFade(false);
     }, 260);
   };
+  const go = (id: string) => cut(() => game.current?.travel(id));
+  const enter = (id: string) =>
+    cut(() => {
+      if (game.current?.enter(id)) setSpeech(rooms[id].welcome);
+    });
+  const leave = () => cut(() => game.current?.leave());
+  // The game is built once, so it reaches these through a ref.
+  const enterRef = useRef(enter);
+  const leaveRef = useRef(leave);
+  useEffect(() => {
+    enterRef.current = enter;
+    leaveRef.current = leave;
+  });
 
   const walking = stage === "walking";
   const [bowling, setBowling] = useState(false);
@@ -192,15 +219,26 @@ export function Neighborhood() {
               </button>
             </div>
           </nav>
-          <p className="tally" aria-label={`${found} of ${TOTAL} flamingos found`}>
-            <svg viewBox="0 0 24 30" width="20" height="25" aria-hidden="true">
-              <path d="M17 4.5c-1.6-2.6-5.4-1.6-5 1.6.3 2.4 3.4 3.8 2.6 7" fill="none" stroke="#ff7fb4" strokeWidth="2.4" strokeLinecap="round" />
-              <path d="M16.4 3.4l4 2.6-1.4 1.6-3-1.6z" fill="#fff6e4" />
-              <ellipse cx="9.8" cy="15" rx="6.8" ry="4.4" fill="#ff7fb4" />
-              <path d="M9 19v10M11.6 19v10" stroke="#ff7fb4" strokeWidth="1.3" />
-            </svg>
-            {found} of {TOTAL}
-          </p>
+          {inside ? (
+            <div className="tools here">
+              <button type="button" onClick={() => setOpen({ kind: "house", id: inside })}>
+                About {nameOf(inside)}
+              </button>
+              <button type="button" onClick={leave}>
+                Go outside
+              </button>
+            </div>
+          ) : (
+            <p className="tally" aria-label={`${found} of ${TOTAL} flamingos found`}>
+              <svg viewBox="0 0 24 30" width="20" height="25" aria-hidden="true">
+                <path d="M17 4.5c-1.6-2.6-5.4-1.6-5 1.6.3 2.4 3.4 3.8 2.6 7" fill="none" stroke="#ff7fb4" strokeWidth="2.4" strokeLinecap="round" />
+                <path d="M16.4 3.4l4 2.6-1.4 1.6-3-1.6z" fill="#fff6e4" />
+                <ellipse cx="9.8" cy="15" rx="6.8" ry="4.4" fill="#ff7fb4" />
+                <path d="M9 19v10M11.6 19v10" stroke="#ff7fb4" strokeWidth="1.3" />
+              </svg>
+              {found} of {TOTAL}
+            </p>
+          )}
 
           <div className="lower">
             <div aria-live="polite">
@@ -239,9 +277,10 @@ export function Neighborhood() {
         </>
       )}
 
-      <House id={open?.kind === "house" ? open.id : null} onClose={close} onGo={go} />
+      <House id={open?.kind === "house" ? open.id : null} inside={inside} onClose={close} onGo={go} onEnter={enter} />
+      <Toy id={open?.kind === "play" ? open.id : null} onClose={close} onDone={(id, result) => (outcome.current = { id, result })} />
       <Sheet open={open?.kind === "projects"} onClose={close} title="Projects">
-        <Directory onWalk={go} />
+        <Directory onWalk={go} onEnter={enter} />
       </Sheet>
       <Sheet open={open?.kind === "map"} onClose={close} title="Hampden" wide>
         <Suspense>{open?.kind === "map" && <HampdenMap you={you} onGo={go} />}</Suspense>
@@ -255,7 +294,37 @@ export function Neighborhood() {
   );
 }
 
-function House({ id, onClose, onGo }: { id: string | null; onClose: () => void; onGo: (id: string) => void }) {
+const nameOf = (id: string) => [...projects, studio].find((p) => p.id === id)?.name ?? "this house";
+
+/** Whatever there is to play with in the room. It starts fresh every time. */
+function Toy({ id, onClose, onDone }: { id: string | null; onClose: () => void; onDone: (id: string, result?: string[]) => void }) {
+  const [shown, setShown] = useState(id);
+  const [round, setRound] = useState(0);
+  if (id !== shown) {
+    setShown(id);
+    if (id) setRound(round + 1);
+  }
+  const toy = shown ? games[shown] : null;
+  return (
+    <Sheet open={id !== null} onClose={onClose} title={toy?.title ?? ""}>
+      {toy && shown && <toy.Game key={round} onClose={onClose} onDone={(result) => onDone(shown, result)} />}
+    </Sheet>
+  );
+}
+
+function House({
+  id,
+  inside,
+  onClose,
+  onGo,
+  onEnter,
+}: {
+  id: string | null;
+  inside: string | null;
+  onClose: () => void;
+  onGo: (id: string) => void;
+  onEnter: (id: string) => void;
+}) {
   // Keep the last house on screen while the sheet closes.
   const [shown, setShown] = useState(id);
   if (id && id !== shown) setShown(id);
@@ -292,11 +361,11 @@ function House({ id, onClose, onGo }: { id: string | null; onClose: () => void; 
             Email {studio.email}
           </a>
         )}
-        <button type="button" className={project && !project.link ? "button" : "button quiet"} onClick={() => onGo(next)}>
+        <button type="button" className={project && !project.link ? "button" : "button quiet"} onClick={() => (inside ? onEnter : onGo)(next)}>
           Next house
         </button>
         <button type="button" className="button quiet" onClick={onClose}>
-          Keep walking
+          {inside ? "Stay a while" : "Keep walking"}
         </button>
       </div>
     </Sheet>

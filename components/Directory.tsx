@@ -1,7 +1,7 @@
 import { projects, studio } from "@/lib/content";
 
-/** Projects, about and contact. Pass `onWalk` to offer a trip to each house. */
-export function Directory({ onWalk }: { onWalk?: (id: string) => void }) {
+/** Projects, about and contact. Pass `onWalk` and `onEnter` to offer a trip to each house. */
+export function Directory({ onWalk, onEnter }: { onWalk?: (id: string) => void; onEnter?: (id: string) => void }) {
   return (
     <>
       <ul className="listing">
@@ -15,10 +15,15 @@ export function Directory({ onWalk }: { onWalk?: (id: string) => void }) {
                 <a href={p.link.href}>{p.link.label}</a>
               </p>
             )}
-            {onWalk && (
-              <button type="button" className="button quiet" onClick={() => onWalk(p.id)}>
-                Walk me there
-              </button>
+            {onWalk && onEnter && (
+              <div className="actions">
+                <button type="button" className="button" onClick={() => onEnter(p.id)}>
+                  Go inside
+                </button>
+                <button type="button" className="button quiet" onClick={() => onWalk(p.id)}>
+                  Walk me there
+                </button>
+              </div>
             )}
           </li>
         ))}
