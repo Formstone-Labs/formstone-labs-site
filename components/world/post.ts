@@ -233,6 +233,14 @@ export class Post {
     for (const t of [...(this.ao ?? []), this.mirror]) t?.setSize(Math.max(2, w >> 1), Math.max(2, h >> 1));
   }
 
+  /** Gets the shaders for this scene ready without holding up the page. */
+  compile(scene: THREE.Scene, camera: THREE.PerspectiveCamera) {
+    this.renderer.setRenderTarget(this.main);
+    const done = this.renderer.compileAsync(scene, camera);
+    this.renderer.setRenderTarget(null);
+    return done;
+  }
+
   private pass(m: THREE.ShaderMaterial, to: THREE.WebGLRenderTarget | null, set: Record<string, unknown>) {
     for (const [k, value] of Object.entries(set)) m.uniforms[k].value = value;
     this.quad.material = m;

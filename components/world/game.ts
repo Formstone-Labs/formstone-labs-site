@@ -63,6 +63,8 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const moon = new THREE.DirectionalLight("#b4c6ff", 0.85);
   const MOON = new THREE.Vector3(-62, 88, -34);
   const SHADE = 58;
+  /** Which way the shadow camera faces. */
+  const TURN = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(MOON, new THREE.Vector3(), new THREE.Vector3(0, 1, 0)));
   moon.castShadow = true;
   moon.shadow.mapSize.setScalar(2048);
   moon.shadow.bias = -0.0004;
@@ -73,8 +75,14 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const shadeAround = (x: number, z: number, force = false) => {
     if (!force && Math.hypot(x - shaded.x, z - shaded.z) < 14) return;
     if (!force || Math.hypot(x - shaded.x, z - shaded.z) > 14) Object.assign(shaded, { x, z });
-    moon.target.position.set(shaded.x, groundAt(shaded.x, shaded.z), shaded.z);
-    moon.position.copy(moon.target.position).add(MOON);
+    // Move by whole pixels of the shadow, so its edges stay put on the ground.
+    const { target } = moon;
+    target.position.set(shaded.x, groundAt(shaded.x, shaded.z), shaded.z).applyQuaternion(TURN.clone().invert());
+    const texel = (SHADE * 2) / moon.shadow.mapSize.x;
+    target.position.x = Math.round(target.position.x / texel) * texel;
+    target.position.y = Math.round(target.position.y / texel) * texel;
+    target.position.applyQuaternion(TURN);
+    moon.position.copy(target.position).add(MOON);
     renderer.shadowMap.needsUpdate = true;
   };
 
@@ -95,7 +103,12 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   /** Where you were on the street, and what has been played so far. */
   let outside: { id: string; x: number; z: number; heading: number } | null = null;
   const finished = new Map<string, string[]>();
+  let drawnAt = -1;
+  /** Something that throws a shadow has come or gone. */
+  let stale = false;
+  let sinceShade = 0;
   const draw = () => {
+    if (pending) resize();
     if (room) {
       room.look(camera.position);
       room.shine();
@@ -106,7 +119,11 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     }
     const { x, z } = camera.position;
     const ahead = camera.getWorldDirection(new THREE.Vector3());
-    lamps.update(x + ahead.x * 9, z + ahead.z * 9, uniforms.uWave.value);
+    const t = uniforms.uTime.value;
+    const dt = drawnAt < 0 ? 0 : t - drawnAt;
+    // After a jump there is nothing to fade from.
+    lamps.update(x + ahead.x * 9, z + ahead.z * 9, uniforms.uWave.value, dt > 0.5 ? 0 : Math.max(dt, 1e-4));
+    drawnAt = t;
     if (post) drawn = post.render(scene, camera);
     else renderer.render(scene, camera);
   };
@@ -119,8 +136,8 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const paved = groundHeight();
   const heightAt = (x: number, z: number) => (room ? 0 : groundAt(x, z) + paved(x, z));
   const slope = (x: number, z: number) => (room ? 0 : groundAt(x, z));
-  const world = new World(mats, painter, solids, paved, phone ? 34 : 60);
-  world.onChange = () => shadeAround(shaded.x, shaded.z, true);
+  const world = new World(mats, painter, solids, paved, phone ? 52 : 64);
+  world.onChange = () => (stale = true);
   scene.add(world.group);
   const heavens = sky();
   scene.add(heavens);
@@ -495,6 +512,13 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     }
     camera.lookAt(lookAt);
     heavens.position.copy(camera.position);
+    // Drawing every shadow again is slow, so new houses share a turn.
+    sinceShade += dt;
+    if (stale && !room && sinceShade > 0.6) {
+      stale = false;
+      sinceShade = 0;
+      shadeAround(shaded.x, shaded.z, true);
+    }
     if (!room) shadeAround(playing ? pos.x : START.x + 20, playing ? pos.z : START.z);
   }
 
@@ -615,12 +639,17 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   let manual = false;
   const best = () => {
     const css = (canvas.clientWidth || innerWidth) * (canvas.clientHeight || innerHeight);
-    return Math.min(devicePixelRatio, phone ? 3 : 2, Math.sqrt((phone ? 3.4e6 : 8.5e6) / css));
+    return Math.min(devicePixelRatio, phone ? 3 : 2, Math.sqrt((phone ? 2.4e6 : 8.5e6) / css));
   };
   const least = () => Math.min(best(), phone ? 1.75 : 1);
   let quality = 1;
   let ratio = 0;
-  const watch = { settle: 0, frames: 0, time: 0, good: 0, patience: 5 };
+  /**
+   * Changing the size of a canvas wipes it. So it only ever happens just before
+   * a frame is drawn, or whoever is walking sees a blank one.
+   */
+  let pending = false;
+  const watch = { settle: 0, frames: 0, time: 0, good: 0, patience: 20 };
   const frame = (now: number) => {
     raf = requestAnimationFrame(frame);
     const gap = (now - last) / 1000;
@@ -641,21 +670,26 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     if (average > 0.027 && ratio > least() + 0.01) {
       quality *= 0.86;
       watch.good = 0;
-      resize();
+      pending = true;
     } else if (average < 0.0185 && quality < 1 && ++watch.good > watch.patience) {
       quality = Math.min(1, quality / 0.86);
       watch.good = 0;
-      watch.patience *= 3;
-      resize();
+      // Going up and down all evening would be worse than either.
+      watch.patience *= 10;
+      pending = true;
     }
   };
   const resize = () => {
+    pending = false;
     const w = canvas.clientWidth || innerWidth;
     const h = canvas.clientHeight || innerHeight;
     ratio = Math.max(least(), best() * quality);
-    renderer.setPixelRatio(ratio);
-    renderer.setSize(w, h, false);
-    post?.setSize(Math.floor(w * ratio), Math.floor(h * ratio));
+    const [pw, ph] = [Math.floor(w * ratio), Math.floor(h * ratio)];
+    if (canvas.width !== pw || canvas.height !== ph) {
+      renderer.setPixelRatio(ratio);
+      renderer.setSize(w, h, false);
+      post?.setSize(pw, ph);
+    }
     camera.aspect = w / h;
     const tall = camera.aspect < 0.8;
     camera.fov = tall ? 66 : 55;
@@ -675,7 +709,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   // ---- Listening ----
   const cleanup = new AbortController();
   const { signal } = cleanup;
-  addEventListener("resize", resize, { signal });
+  addEventListener("resize", () => (pending = true), { signal });
   const typing = (e: Event) => e.target instanceof HTMLElement && e.target.closest("input, textarea, select, dialog");
   addEventListener(
     "keydown",
@@ -748,9 +782,15 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   canvas.addEventListener("pointerup", release, { signal });
   canvas.addEventListener("pointercancel", release, { signal });
 
-  raf = requestAnimationFrame((t) => {
-    last = t;
-    frame(t);
+  let over = false;
+  /** Resolves once the graphics card has everything it needs, so the first steps don't stutter. */
+  const ready = (post ? post.compile(scene, camera) : renderer.compileAsync(scene, camera)).then(() => {
+    if (over) return;
+    draw();
+    raf = requestAnimationFrame((t) => {
+      last = t;
+      frame(t);
+    });
   });
 
   const arriveNow = () => {
@@ -780,6 +820,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   };
   const teleport = (x: number, z: number, h: number) => {
     stepOut();
+    drawnAt = -1;
     const spot = openSpot(solids, x, z);
     pos.set(spot.x, heightAt(spot.x, spot.z), spot.z);
     world.update(pos.x, pos.z, true);
@@ -792,6 +833,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   };
 
   return {
+    ready,
     /** Throw the switch. */
     start() {
       playing = true;
@@ -954,6 +996,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       },
     },
     dispose() {
+      over = true;
       cancelAnimationFrame(raf);
       cleanup.abort();
       sound.dispose();

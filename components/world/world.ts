@@ -5,12 +5,14 @@ import { newBatches, paintedScreens, paintSigns, shell, trimmings, type Kit, typ
 import { BALL_DROP } from "./layout";
 import { frontOf, map, type Solids } from "./map";
 import { Bulbs, bulbMaterial, reflectionMaterial, windowMaterial, Windows, type Materials, type SignPainter } from "./materials";
-import { avenue, barricades, Furniture, ground, murals, streetSigns, wires } from "./street";
+import { avenue, barricades, Furniture, groundPlan, layGround, murals, streetSigns, wires } from "./street";
 import { ballPole, dressHouses, LIT, thirtyFourthStreet } from "./thirtyFourth";
 
 const TILE = 72;
 /** Nothing shows through the fog past here. */
 const FAR = 255;
+/** Curbs, cars and lamp posts are too small to miss past here. */
+const SMALL = 150;
 
 type Tile = {
   x0: number;
@@ -36,6 +38,7 @@ export class World {
   private reflections = reflectionMaterial();
   private signs: THREE.Material;
   private furniture: Furniture;
+  private plan = groundPlan(TILE);
   private screens: Kit["screens"];
   /** Called when something that throws a shadow has been added or taken away. */
   onChange = () => {};
@@ -73,9 +76,12 @@ export class World {
       if (!b.far && !b.k && b.e.includes("2")) t.near.push(id);
     });
     for (const list of [map.lamps, map.cars, map.trees, map.poles]) for (const p of list) tileAt(p[0] / 10, p[1] / 10);
+    for (const k of this.plan.keys()) {
+      const [i, j] = k.split(",").map(Number);
+      tileAt((i + 0.5) * TILE, (j + 0.5) * TILE);
+    }
     this.queue = [...this.tiles];
 
-    this.group.add(ground(mats));
     this.group.add(wires((p) => new THREE.LineBasicMaterial(p)));
 
     const block = this.kit();
@@ -122,6 +128,8 @@ export class World {
     for (const id of t.ids) shell(kit, id);
     t.group = new THREE.Group();
     t.furniture = new THREE.Group();
+    const plan = this.plan.get(`${t.x0 / TILE},${t.z0 / TILE}`);
+    if (plan) layGround(this.mats, plan, t.group, t.furniture, 77 + t.x0 * 31 + t.z0);
     this.furniture.place(t.furniture, kit.bulbs, (x, z) => x >= t.x0 && x < t.x0 + TILE && z >= t.z0 && z < t.z0 + TILE);
     this.meshes(kit, t.group);
     t.group.add(t.furniture);
@@ -147,7 +155,7 @@ export class World {
       if (!t.group) continue;
       const d = this.distance(t, x, z);
       t.group.visible = d < FAR;
-      t.furniture!.visible = d < 150;
+      t.furniture!.visible = d < SMALL;
       const close = d < 30;
       if (t.close !== close) {
         t.close = close;

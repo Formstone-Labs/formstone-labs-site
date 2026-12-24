@@ -38,22 +38,41 @@ function lamps(): Lamp[] {
   return list;
 }
 
-/** Picks the lamps nearest the walker, and fades the furthest so none of them pops. */
+/**
+ * Lights the lamps nearest the walker. A lamp keeps its slot until it has faded
+ * right out, and the next one fades in after it, so none of them pops.
+ */
 export class Lamps {
   private all = lamps().map((l) => ({ ...l, d: 0 }));
+  private slots: { lamp: (Lamp & { d: number }) | null; k: number }[];
   constructor(private count: number) {
     uniforms.uLamp.value = Array.from({ length: count }, () => new THREE.Vector4(0, -999, 0, 1));
     uniforms.uGlow.value = Array.from({ length: count }, () => new THREE.Vector3());
+    this.slots = Array.from({ length: count }, () => ({ lamp: null, k: 0 }));
   }
-  update(x: number, z: number, wave: number) {
-    for (const l of this.all) l.d = Math.max(0, Math.hypot(l.x - x, l.z - z) - l.reach * 0.7);
+  /** `dt` of 0 puts everything where it belongs at once. */
+  update(x: number, z: number, wave: number, dt: number) {
+    for (const l of this.all) l.d = Math.hypot(l.x - x, l.z - z) - l.reach * 0.7;
     this.all.sort((a, b) => a.d - b.d);
+    const wanted = new Set(this.all.slice(0, this.count));
+    if (!dt) for (const s of this.slots) if (s.lamp && !wanted.has(s.lamp)) s.lamp = null;
+    for (const s of this.slots) if (s.lamp) wanted.delete(s.lamp);
+    // Whoever is still waiting, nearest first, and only a lamp that has lost its place gives one up.
+    const waiting = [...wanted];
     const edge = this.all[this.count]?.d ?? 1e3;
-    for (let i = 0; i < this.count; i++) {
-      const l = this.all[i];
+    this.slots.forEach((s, i) => {
+      if (!s.lamp) {
+        s.lamp = waiting.shift() ?? null;
+        s.k = 0;
+      }
+      if (!s.lamp) return;
+      const l = s.lamp;
+      const on = l.d < edge ? 1 : 0;
+      s.k = dt ? THREE.MathUtils.clamp(s.k + (on ? dt : -dt) * 1.8, 0, 1) : on;
+      const k = s.k * s.k * (3 - 2 * s.k) * (l.block === undefined ? 1 : THREE.MathUtils.smoothstep(wave - l.block, 0, 6));
       uniforms.uLamp.value[i].set(l.x, l.y, l.z, l.reach);
-      const k = (1 - THREE.MathUtils.smoothstep(l.d, edge * 0.7, edge + 0.01)) * (l.block === undefined ? 1 : THREE.MathUtils.smoothstep(wave - l.block, 0, 6));
       uniforms.uGlow.value[i].set(l.color.r, l.color.g, l.color.b).multiplyScalar(k);
-    }
+      if (!on && s.k === 0) s.lamp = null;
+    });
   }
 }

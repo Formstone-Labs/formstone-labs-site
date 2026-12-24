@@ -211,7 +211,10 @@ export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color, 
         // Painted light for the glow of the whole street, lamps for the shape of things.
         vec3 lamp = lightAt(vAt, flatN, vUp) * relief * .5;
         vec3 soft, hot;
-        lampsAt(vAt, bumpN, flatN, toEye, SHARP, soft, hot);
+        // Where the grain is finer than a pixel its highlights would sparkle on and off with every step, so spread them out.
+        vec3 nx = dFdx(bumpN), ny = dFdy(bumpN);
+        float fine = min(dot(nx, nx) + dot(ny, ny), 1.0);
+        lampsAt(vAt, bumpN, flatN, toEye, SHARP / (1.0 + SHARP * fine * .9), soft, hot);
         lamp += soft;
         #ifdef GROUND
           float ao = shadeAt(vAt);
@@ -231,8 +234,11 @@ export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color, 
         }
         #endif
         #ifdef SPARKLE
-          float glint = grit(floor(vAt.xz * 90.0) + floor(toEye.xz * 14.0));
-          reflectedLight.indirectDiffuse += (lamp + vec3(.05, .06, .1)) * step(.9965, glint) * 5.0 * smoothstep(16.0, 3.0, distance(cameraPosition, vAt));
+          // Each flake catches the light from its own angle, and fades in and out as you pass.
+          float flake = grit(floor(vAt.xz * 60.0));
+          float turned = .5 + .5 * sin(flake * 6283.0 + dot(toEye.xz, vec2(17.0, 13.0)));
+          float crisp = smoothstep(.012, .004, max(length(dFdx(vAt.xz)), length(dFdy(vAt.xz))));
+          reflectedLight.indirectDiffuse += (lamp + vec3(.05, .06, .1)) * step(.985, flake) * smoothstep(.7, 1.0, turned) * 4.0 * crisp;
         #endif
         #ifdef ROAD
           // Wet: darker, with the sky sliding across it at a low angle.
@@ -787,6 +793,9 @@ export function reflectionMaterial() {
         vHit = mix(cameraPosition.xz, w.xz, t);
         vOn = smoothstep(0.0, 1.5, uWave - data.y) * smoothstep(130.0, 40.0, -mv.z) / (1.0 + up * .3) * min(1.0, data.x * data.x * 7.0);
         vColor = color;
+        // A street lamp lays a long stripe on wet asphalt, towards whoever is looking.
+        float lamp = smoothstep(.8, 1.4, data.x);
+        vOn *= 1.0 + lamp * 9.0;
         float s = data.x * uScale / max(-mv.z, .1);
         // Up close a reflection is as wide as a hand, and mostly blur.
         vOn /= 1.0 + 9.0 * s / uScale * (1.0 + up * .4);

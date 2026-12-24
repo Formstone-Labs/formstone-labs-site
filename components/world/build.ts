@@ -51,11 +51,19 @@ export class Batch {
       this.uv = grow(this.uv);
       this.col = grow(this.col);
     }
-    this.pos.set([x, y, z], i * 3);
-    this.nor.set([nx * 32767, ny * 32767, nz * 32767, 0], i * 4);
+    const { pos, nor, col } = this;
+    pos[i * 3] = x;
+    pos[i * 3 + 1] = y;
+    pos[i * 3 + 2] = z;
+    nor[i * 4] = nx * 32767;
+    nor[i * 4 + 1] = ny * 32767;
+    nor[i * 4 + 2] = nz * 32767;
     this.uv[i * 2] = u;
     this.uv[i * 2 + 1] = w;
-    this.col.set([c[0], c[1], c[2], 255], i * 4);
+    col[i * 4] = c[0];
+    col[i * 4 + 1] = c[1];
+    col[i * 4 + 2] = c[2];
+    col[i * 4 + 3] = 255;
     return i;
   }
 
@@ -178,13 +186,15 @@ export function drape(t: { p: number[]; i: number[] }, height: (x: number, z: nu
     const k = a < b ? a * 2097152 + b : b * 2097152 + a;
     let m = cut.get(k);
     if (m !== undefined) return m;
+    // The squares either side of an edge are laid at different times, so measure it the same way round.
+    if (p[a * 2] > p[b * 2] || (p[a * 2] === p[b * 2] && p[a * 2 + 1] > p[b * 2 + 1])) [a, b] = [b, a];
     const [ax, az, bx, bz] = [p[a * 2], p[a * 2 + 1], p[b * 2], p[b * 2 + 1]];
     const l = Math.hypot(bx - ax, bz - az);
     let off = 0;
-    if (l > least) {
+    if (l > least && l <= 40) {
       const [ya, yb] = [height(ax, az), height(bx, bz)];
       const n = Math.min(24, Math.max(2, Math.ceil(l / 1.5)));
-      for (let i = 1; i < n; i++) off = Math.max(off, Math.abs(ya + ((yb - ya) * i) / n - height(ax + ((bx - ax) * i) / n, az + ((bz - az) * i) / n)));
+      for (let i = 1; i < n && off <= error; i++) off = Math.max(off, Math.abs(ya + ((yb - ya) * i) / n - height(ax + ((bx - ax) * i) / n, az + ((bz - az) * i) / n)));
     }
     m = -1;
     if (off > error || l > 40) {

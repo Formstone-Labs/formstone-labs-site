@@ -59,30 +59,77 @@ function intersections() {
   return corners;
 }
 
-/** Roads, sidewalks, curbs, crossings and paint. One mesh of each, since they are nearly flat. */
-export function ground(mats: Materials) {
-  const group = new THREE.Group();
-  const add = (b: Batch, m: THREE.Material, order: number) => {
+type Laid = Record<"road" | "walk" | "alley" | "yard", number[]> & { curb: number[][]; crossings: number[][]; lines: { x: number; z: number; dx: number; dz: number }[] };
+/** Sorts everything on the ground into squares, so each can be laid when somebody comes near it. */
+export function groundPlan(size: number) {
+  const squares = new Map<string, Laid>();
+  const at = (x: number, z: number) => {
+    const k = `${Math.floor(x / size)},${Math.floor(z / size)}`;
+    let q = squares.get(k);
+    if (!q) squares.set(k, (q = { road: [], walk: [], alley: [], yard: [], curb: [], crossings: [], lines: [] }));
+    return q;
+  };
+  for (const kind of ["road", "walk", "alley", "yard"] as const) {
+    const { p, i } = map[kind];
+    for (let t = 0; t < i.length; t += 3) {
+      const [a, b, c] = [i[t] * 2, i[t + 1] * 2, i[t + 2] * 2];
+      at((p[a] + p[b] + p[c]) / 30, (p[a + 1] + p[b + 1] + p[c + 1]) / 30)[kind].push(i[t], i[t + 1], i[t + 2]);
+    }
+  }
+  for (const c of map.curb)
+    for (let i = 0; i + 3 < c.length; i += 2) {
+      const [ax, az, bx, bz] = c.slice(i, i + 4).map((v) => v / 10);
+      const n = Math.ceil(Math.hypot(bx - ax, bz - az) / 48);
+      for (let k = 0; k < n; k++) {
+        const piece = [ax + ((bx - ax) * k) / n, az + ((bz - az) * k) / n, ax + ((bx - ax) * (k + 1)) / n, az + ((bz - az) * (k + 1)) / n];
+        at((piece[0] + piece[2]) / 2, (piece[1] + piece[3]) / 2).curb.push(piece);
+      }
+    }
+  for (const c of map.crossings) at(c[0] / 10, c[1] / 10).crossings.push(c);
+  // Double yellow lines on the busy streets. 34th belongs to people tonight.
+  for (const name of ["West 36th Street", "Falls Road", "Roland Avenue", "Keswick Road", "Chestnut Avenue"])
+    for (const p of along(name, 1.5)) {
+      if (nearCrossing(p.x, p.z, 4) || intersections().some((c) => Math.hypot(c.x - p.x, c.z - p.z) < 9)) continue;
+      at(p.x, p.z).lines.push(p);
+    }
+  return squares;
+}
+
+/** One square of road, sidewalk and snow in `group`, with its curbs, paint and what the plow left in `small`. */
+export function layGround(mats: Materials, plan: Laid, group: THREE.Group, small: THREE.Group, seed: number) {
+  const add = (b: Batch, m: THREE.Material, order: number, to = group) => {
+    if (!b.count) return;
     const mesh = new THREE.Mesh(b.geometry(), m);
     mesh.receiveShadow = true;
     mesh.renderOrder = order;
-    mesh.frustumCulled = false;
-    group.add(mesh);
+    to.add(mesh);
   };
   const road = new Batch();
-  const lay = (b: Batch, t: { p: number[]; i: number[] }, up: number, color: string, tile: number, error?: number, least?: number) => {
-    const d = drape(t, groundAt, error, least);
+  const lay = (b: Batch, kind: "road" | "walk" | "alley" | "yard", up: number, color: string, tile: number, error?: number, least?: number) => {
+    // Only the corners this square uses.
+    const from = map[kind].p;
+    const mine = new Map<number, number>();
+    const p: number[] = [];
+    const i = plan[kind].map((v) => {
+      let k = mine.get(v);
+      if (k === undefined) {
+        mine.set(v, (k = p.length / 2));
+        p.push(from[v * 2], from[v * 2 + 1]);
+      }
+      return k;
+    });
+    const d = drape({ p, i }, groundAt, error, least);
     b.floor(d.p, d.i, (x, z) => groundAt(x, z) + up, color, tile, 1);
     return d;
   };
-  lay(road, map.road, 0, "#4b4b55", 5, 0.025, 1.8);
+  lay(road, "road", 0, "#4b4b55", 5, 0.025, 1.8);
   add(road, mats.asphalt, -12);
   const walk = new Batch();
-  lay(walk, map.walk, CURB, "#98949c", 3, 0.03, 1.6);
-  lay(walk, map.alley, 0.01, "#65636c", 3, 0.03, 1.6);
+  lay(walk, "walk", CURB, "#98949c", 3, 0.03, 1.6);
+  lay(walk, "alley", 0.01, "#65636c", 3, 0.03, 1.6);
   add(walk, mats.walk, -8);
   const snow = new Batch();
-  const drift = lay(snow, map.yard, CURB + 0.03, "#e9efff", 6, 0.07, 2.6);
+  const drift = lay(snow, "yard", CURB + 0.03, "#e9efff", 6, 0.07, 2.6);
   // Close the edge where the snow stops, or you can see under it.
   const rim = new Map<number, [number, number]>();
   const n = drift.p.length / 2;
@@ -98,7 +145,8 @@ export function ground(mats: Materials) {
       snow.quad(ID, [px, py - 0.14, pz], [qx, qy - 0.14, qz], [qx, qy + 0.03, qz], [px, py + 0.03, pz], "#8b8a93");
   }
 
-  const r = seeded(77);
+  const r = seeded(seed);
+  const banks = new Batch();
   const plain = new Batch();
   const curbstone = (px: number, pz: number, qx: number, qz: number) => {
     const n = Math.ceil(Math.hypot(qx - px, qz - pz) / 3);
@@ -108,66 +156,60 @@ export function ground(mats: Materials) {
       plain.quad(ID, [ax, ya - 0.06, az], [bx, yb - 0.06, bz], [bx, yb + CURB + 0.005, bz], [ax, ya + CURB + 0.005, az], "#cfc9c6");
     }
   };
-  for (const c of map.curb) {
-    for (let i = 0; i + 3 < c.length; i += 2) {
-      const [ax, az, bx, bz] = c.slice(i, i + 4).map((v) => v / 10);
-      const l = Math.hypot(bx - ax, bz - az);
-      if (l < 0.05) continue;
-      for (const [px, pz, qx, qz] of [[ax, az, bx, bz], [bx, bz, ax, az]])
-        curbstone(px, pz, qx, qz);
-      // What the plow left.
-      const m = frame((ax + bx) / 2, 0, (az + bz) / 2, (bz - az) / l, -(bx - ax) / l);
-      const steps = Math.max(1, Math.round(l / 0.8));
-      let from = -1;
-      const bank: { x: number; h: number; y: number }[] = [];
-      const flush = () => {
-        if (bank.length < 4) bank.length = 0;
-        else bank[bank.length - 1].h = 0.02;
-        for (let k = 0; k + 1 < bank.length; k++) {
-          const [p, q] = [bank[k], bank[k + 1]];
-          const sides = [[-0.52, 0], [-0.4, 0.42], [-0.2, 0.86], [0, 1], [0.2, 0.86], [0.4, 0.42], [0.52, 0]];
-          for (let s = 0; s < 6; s++) {
-            const [o0, k0] = sides[s];
-            const [o1, k1] = sides[s + 1];
-            snow.quad(m, [q.x, q.y + q.h * k0, -o0], [q.x, q.y + q.h * k1, -o1], [p.x, p.y + p.h * k1, -o1], [p.x, p.y + p.h * k0, -o0], "#f1f5ff", [q.x / 6, o0 / 6, p.x / 6, o1 / 6]);
-          }
+  for (const [ax, az, bx, bz] of plan.curb) {
+    const l = Math.hypot(bx - ax, bz - az);
+    if (l < 0.05) continue;
+    for (const [px, pz, qx, qz] of [[ax, az, bx, bz], [bx, bz, ax, az]])
+      curbstone(px, pz, qx, qz);
+    // What the plow left.
+    const m = frame((ax + bx) / 2, 0, (az + bz) / 2, (bz - az) / l, -(bx - ax) / l);
+    const steps = Math.max(1, Math.round(l / 0.8));
+    let from = -1;
+    const bank: { x: number; h: number; y: number }[] = [];
+    const flush = () => {
+      if (bank.length < 4) bank.length = 0;
+      else bank[bank.length - 1].h = 0.02;
+      for (let k = 0; k + 1 < bank.length; k++) {
+        const [p, q] = [bank[k], bank[k + 1]];
+        const sides = [[-0.52, 0], [-0.4, 0.42], [-0.2, 0.86], [0, 1], [0.2, 0.86], [0.4, 0.42], [0.52, 0]];
+        for (let s = 0; s < 6; s++) {
+          const [o0, k0] = sides[s];
+          const [o1, k1] = sides[s + 1];
+          banks.quad(m, [q.x, q.y + q.h * k0, -o0], [q.x, q.y + q.h * k1, -o1], [p.x, p.y + p.h * k1, -o1], [p.x, p.y + p.h * k0, -o0], "#f1f5ff", [q.x / 6, o0 / 6, p.x / 6, o1 / 6]);
         }
-        bank.length = 0;
-      };
-      for (let k = 0; k <= steps; k++) {
-        const u = -l / 2 + (l * k) / steps;
-        const [wx, wz] = [m.elements[0] * u + m.elements[12], m.elements[2] * u + m.elements[14]];
-        const clear = onLitBlock(wx, wz, 8) || nearCrossing(wx, wz, 6) || (from < 0 && r() < 0.12);
-        if (clear) {
-          flush();
-          from = 2;
-        } else if (--from < 0) bank.push({ x: u, y: groundAt(wx, wz), h: bank.length ? 0.16 + r() * 0.2 : 0.03 });
       }
-      flush();
+      bank.length = 0;
+    };
+    for (let k = 0; k <= steps; k++) {
+      const u = -l / 2 + (l * k) / steps;
+      const [wx, wz] = [m.elements[0] * u + m.elements[12], m.elements[2] * u + m.elements[14]];
+      const clear = onLitBlock(wx, wz, 8) || nearCrossing(wx, wz, 6) || (from < 0 && r() < 0.12);
+      if (clear) {
+        flush();
+        from = 2;
+      } else if (--from < 0) bank.push({ x: u, y: groundAt(wx, wz), h: bank.length ? 0.16 + r() * 0.2 : 0.03 });
     }
+    flush();
   }
   /** A patch of paint that follows the road. */
   const paint = (m: THREE.Matrix4, u0: number, u1: number, l: number, color: string) => {
     const e = m.elements;
-    const y = (x: number, z: number) => groundAt(e[0] * x + e[8] * z + e[12], e[2] * x + e[10] * z + e[14]) - e[13] + 0.022;
+    const y = (x: number, z: number) => groundAt(e[0] * x + e[8] * z + e[12], e[2] * x + e[10] * z + e[14]) - e[13] + 0.034;
     for (const [a, b] of [[-l, 0], [0, l]]) plain.quad(m, [u0, y(u0, b), b], [u1, y(u1, b), b], [u1, y(u1, a), a], [u0, y(u0, a), a], color);
   };
   // Crosswalks.
-  for (const [x, z, a, w] of map.crossings) {
+  for (const [x, z, a, w] of plan.crossings) {
     const m = post(x, z, a);
     const half = w / 20 - 0.35;
     for (let u = -half; u < half; u += 0.95) paint(m, u, u + 0.45, 1.35, "#c9ccd8");
   }
-  // Double yellow lines on the busy streets. 34th belongs to people tonight.
-  for (const name of ["West 36th Street", "Falls Road", "Roland Avenue", "Keswick Road", "Chestnut Avenue"])
-    for (const p of along(name, 1.5)) {
-      if (nearCrossing(p.x, p.z, 4) || intersections().some((c) => Math.hypot(c.x - p.x, c.z - p.z) < 9)) continue;
-      const m = frame(p.x, groundAt(p.x, p.z), p.z, p.dx, p.dz);
-      for (const o of [-0.13, 0.05]) paint(m, o, o + 0.09, 0.76, "#d8a93a");
-    }
-  add(plain, mats.plain, -8);
+  for (const p of plan.lines) {
+    const m = frame(p.x, groundAt(p.x, p.z), p.z, p.dx, p.dz);
+    for (const o of [-0.13, 0.05]) paint(m, o, o + 0.09, 0.76, "#d8a93a");
+  }
+  add(plain, mats.plain, -8, small);
   add(snow, mats.snow, -7);
-  return group;
+  add(banks, mats.snow, -7, small);
 }
 
 /** Where the sidewalks are, from a picture of them: how far they stand above the lie of the land. */

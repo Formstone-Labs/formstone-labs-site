@@ -81,6 +81,8 @@ export function Neighborhood() {
         },
       });
       game.current = g;
+      await g.ready;
+      if (gone) return;
       if (new URLSearchParams(location.search).has("debug")) (window as unknown as { hampden?: Game }).hampden = g;
       setStage("ready");
     })().catch((error) => {

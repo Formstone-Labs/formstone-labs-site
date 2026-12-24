@@ -17,7 +17,6 @@ export type Look = {
 
 const RING = 0.125;
 const HEAD_Y = 1.53;
-const SEG = 56;
 
 /** Radius of the beehive at height t, before it is wound. */
 const hive = (t: number) => {
@@ -30,9 +29,10 @@ const hive = (t: number) => {
  * One surface, wound like a soft-serve: a groove runs round and round from the
  * nape to the crown, and the strands follow it.
  */
-function beehive(rings: number) {
+function beehive(rings: number, fine: boolean) {
+  const SEG = fine ? 56 : 32;
   const H = 0.22 + rings * RING;
-  const rows = 14 + rings * 9;
+  const rows = fine ? 14 + rings * 9 : 8 + rings * 6;
   const pos: number[] = [];
   const uv: number[] = [];
   const idx: number[] = [];
@@ -81,10 +81,10 @@ function beehive(rings: number) {
   return g;
 }
 
-function hairGeometry(rings: number, color: string) {
+function hairGeometry(rings: number, color: string, fine: boolean) {
   const b = new Batch();
   const deep = new THREE.Color(color).multiplyScalar(0.8);
-  b.shape(beehive(rings), ID, color);
+  b.shape(beehive(rings, fine), ID, color);
   // Swept bangs, and a flip at each cheek.
   const curl = (s: number) =>
     new THREE.TubeGeometry(
@@ -188,7 +188,7 @@ export class Figure {
     private mats: Materials,
     private look: Look,
     /** Passers-by get less fur, since nobody stops to look. At 0 it's plain trim, with both hands free. */
-    fluff = 2,
+    private fluff = 2,
   ) {
     const mesh = (b: Batch, material: THREE.Material = mats.person) => new THREE.Mesh(b.geometry(), material);
     const furColor = look.leopard ? "#3a2420" : "#fbf3e6";
@@ -278,7 +278,7 @@ export class Figure {
     const base = new THREE.Color(skin);
     const mix = new THREE.Color();
     // Rouge is painted into the skin, so there is no edge to it.
-    b.shape(new THREE.SphereGeometry(1, 40, 30), at(ID, 0, Y, 0, [0.222, 0.245, 0.222]), (p) => {
+    b.shape(new THREE.SphereGeometry(1, this.fluff > 1 ? 40 : 26, this.fluff > 1 ? 30 : 20), at(ID, 0, Y, 0, [0.222, 0.245, 0.222]), (p) => {
       const d = Math.min(Math.hypot(p.x - 0.52, p.y + 0.24, p.z - 0.8), Math.hypot(p.x + 0.52, p.y + 0.24, p.z - 0.8));
       return mix.copy(base).lerp(blush, Math.max(0, 1 - d / 0.36));
     });
@@ -287,9 +287,9 @@ export class Figure {
     const smile = (r: number, drop: number, z: number) =>
       new THREE.TubeGeometry(
         new THREE.CatmullRomCurve3([-1, -0.55, 0, 0.55, 1].map((u) => new THREE.Vector3(u * 0.056, Y - 0.098 - (1 - u * u) * drop, z - u * u * 0.014))),
-        22,
+        this.fluff > 1 ? 22 : 12,
         r,
-        10,
+        this.fluff > 1 ? 10 : 6,
       );
     for (const [r, drop, z, c] of [[0.0115, 0.018, 0.206, "#c91a3e"], [0.0135, 0.036, 0.201, "#e23455"]] as const) {
       const g = smile(r, drop, z);
@@ -312,7 +312,7 @@ export class Figure {
         [[-0.054, 0.016], [-0.034, -0.03], [0.012, -0.044], [0.052, -0.018], [0.066, 0.026], [0.098, 0.066], [0.05, 0.05], [-0.01, 0.043]].map(([u, v]) => new THREE.Vector3(x + s * u, Y + 0.032 + v, 0.24 - Math.max(0, u) * 0.36)),
         true,
       );
-      const g = new THREE.TubeGeometry(rim, 48, 0.0088, 8, true);
+      const g = new THREE.TubeGeometry(rim, this.fluff > 1 ? 48 : 28, 0.0088, this.fluff > 1 ? 8 : 5, true);
       b.shape(g, ID, glasses);
       g.dispose();
       for (let i = 0; i < 3; i++) b.shape(ball(7), at(ID, x + s * (0.062 + i * 0.012), Y + 0.078 + i * 0.006, 0.226 - i * 0.005, 0.0062), "#ffffff");
@@ -341,7 +341,7 @@ export class Figure {
       this.headTop.remove(this.hair);
       this.hair.geometry.dispose();
     }
-    this.hair = new THREE.Mesh(hairGeometry(rings, this.look.hair), this.mats.hair);
+    this.hair = new THREE.Mesh(hairGeometry(rings, this.look.hair, this.fluff > 1), this.mats.hair);
     this.headTop.add(this.hair);
     this.look.rings = rings;
   }
