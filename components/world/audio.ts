@@ -95,7 +95,7 @@ export class Sound {
     s.start();
   }
 
-  play(name: "switch" | "flamingo" | "knock" | "pins" | "roll" | "boom" | "all") {
+  play(name: "switch" | "flamingo" | "knock" | "pins" | "roll" | "boom" | "all" | "bike") {
     if (!this.on || !this.ctx) return;
     const t = this.ctx.currentTime;
     const out = this.effects!;
@@ -105,6 +105,7 @@ export class Sound {
     }
     if (name === "flamingo") [76, 79, 84].forEach((m, i) => this.bell(hz(m), t + i * 0.09, 0.8, out, 0.9));
     if (name === "all") [72, 76, 79, 84, 79, 84, 88].forEach((m, i) => this.bell(hz(m), t + i * 0.13, 1.4, out, 0.9));
+    if (name === "bike") [0, 0.09, 0.18, 0.42, 0.51, 0.6].forEach((d) => this.bell(2350, t + d, 0.5, out, 0.5, "triangle"));
     if (name === "knock") [0, 140, 280].forEach((ms) => window.setTimeout(() => this.on && this.noise(0.09, 420, 5), ms));
     if (name === "pins") [0, 40, 90, 170].forEach((ms) => window.setTimeout(() => this.on && this.noise(0.12, 1300, 4), ms));
     if (name === "roll") this.noise(1.1, 160, 5);

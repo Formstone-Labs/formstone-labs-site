@@ -15,6 +15,7 @@ const HampdenMap = lazy(() => import("./HampdenMap").then((m) => ({ default: m.H
 
 type Stage = "loading" | "ready" | "arriving" | "walking" | "unsupported";
 type Open = { kind: "house" | "play"; id: string } | { kind: "map" } | { kind: "projects" } | null;
+type Whereabouts = ReturnType<Game["where"]> & { rides: ReturnType<Game["rides"]> };
 type Speech = { who: string; text: string } | null;
 
 const TOTAL = FLAMINGOS.length;
@@ -36,7 +37,7 @@ export function Neighborhood() {
   const [inside, setInside] = useState<string | null>(null);
   /** How the game went. The room shows it once the sheet is out of the way. */
   const outcome = useRef<{ id: string; result?: string[] } | null>(null);
-  const [you, setYou] = useState({ x: 0, z: 0, heading: 0 });
+  const [you, setYou] = useState<Whereabouts>({ x: 0, z: 0, heading: 0, rides: [] });
 
   useEffect(() => {
     let gone = false;
@@ -196,7 +197,7 @@ export function Neighborhood() {
               <button
                 type="button"
                 onClick={() => {
-                  if (game.current) setYou(game.current.where());
+                  if (game.current) setYou({ ...game.current.where(), rides: game.current.rides() });
                   setOpen({ kind: "map" });
                 }}
               >

@@ -158,6 +158,10 @@ let coatShape: THREE.BufferGeometry | undefined;
 
 /** Shaggy trim. */
 const fur = (b: Batch, m: THREE.Matrix4, r: number, squash: number, thick: number, color: string, rows = 2) => {
+  if (!rows) {
+    b.shape(torus(thick / r, 20), at(m, 0, 0, 0, [r, r * squash, r], 0, 0, Math.PI / 2), color);
+    return;
+  }
   const rand = seeded(Math.round(r * 1000));
   const n = Math.round((r * 6.28) / (thick * 0.72));
   for (let i = 0; i < n; i++) {
@@ -183,7 +187,7 @@ export class Figure {
   constructor(
     private mats: Materials,
     private look: Look,
-    /** Passers-by get less fur. Nobody stops to look. */
+    /** Passers-by get less fur, since nobody stops to look. At 0 it's plain trim, with both hands free. */
     fluff = 2,
   ) {
     const mesh = (b: Batch, material: THREE.Material = mats.person) => new THREE.Mesh(b.geometry(), material);
@@ -237,7 +241,7 @@ export class Figure {
       const glove = look.leopard ? "#e2468f" : look.skin;
       hand.shape(ball(14), at(ID, 0, -0.51, 0.005, [0.05, 0.075, 0.058]), glove);
       hand.shape(ball(10), at(ID, -s * 0.04, -0.485, 0.03, [0.02, 0.04, 0.022], 0, -s * 0.5), glove);
-      if (s > 0 && look.rings) {
+      if (s > 0 && look.rings && fluff) {
         // Pocketbook.
         const p = at(ID, 0.02, -0.735, 0, 1, Math.PI / 2);
         const bag = look.leopard ? "#e2468f" : look.glasses;
@@ -345,6 +349,29 @@ export class Figure {
     return 0.2 + (this.look.rings ?? 0) * RING;
   }
 
+  /** Sitting on a bicycle, hands on the bars. `turn` is how far round the pedals are. */
+  pedal(dt: number, turn: number) {
+    this.blink -= dt;
+    if (this.blink < -0.12) this.blink = 1.8 + Math.random() * 3.4;
+    this.lids.visible = this.blink < 0;
+    [0, Math.PI].forEach((o, i) => {
+      this.legs[i].rotation.x = -0.95 + Math.sin(turn + o) * 0.38;
+      this.arms[i].rotation.set(-1.15, 0, (i ? 1 : -1) * 0.12);
+    });
+    this.body.rotation.set(0.12, 0, Math.sin(turn) * 0.04);
+    if (this.hair) this.hair.rotation.z = -Math.sin(turn) * 0.05;
+  }
+
+  /** Sitting down with nothing to do but wave. */
+  perch(dt: number, t: number) {
+    this.pedal(dt, 0);
+    this.legs[0].rotation.x = -1.42 + Math.sin(t * 3) * 0.08;
+    this.legs[1].rotation.x = -1.42 - Math.sin(t * 3) * 0.08;
+    this.arms[0].rotation.set(-0.5, 0, -0.35);
+    this.arms[1].rotation.set(-2.7, 0, 0.5 + Math.sin(t * 7) * 0.3);
+    this.body.rotation.set(-0.04, 0, Math.sin(t * 1.8) * 0.05);
+  }
+
   /** `speed` 0 stands and breathes; about 1 is a stroll. */
   animate(dt: number, speed: number, wave = false) {
     this.phase += dt * (speed > 0.05 ? 5 + speed * 4.5 : 1.8);
@@ -355,6 +382,8 @@ export class Figure {
     const amp = Math.min(speed, 1.6) * 0.5;
     this.legs[0].rotation.x = s * amp;
     this.legs[1].rotation.x = -s * amp;
+    this.body.rotation.x = 0;
+    this.arms[0].rotation.z = -0.3;
     this.arms[0].rotation.x = -s * amp * 0.9;
     this.arms[1].rotation.x = wave ? -2.7 : s * amp * 0.9;
     this.arms[1].rotation.z = wave ? 0.5 + Math.sin(this.phase * 4) * 0.3 : 0.3;

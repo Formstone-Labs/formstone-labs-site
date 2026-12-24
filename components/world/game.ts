@@ -8,6 +8,7 @@ import { Duckpins, LANE_Y } from "./duckpins";
 import { Figure, flamingoGeometry } from "./figures";
 import { lendFlamingo, planOf } from "./houses";
 import { FLAMINGOS } from "./flamingos";
+import { Kinetics } from "./kinetics";
 import { BALL_DROP, DUCKPINS, STOPS, doorstep } from "./layout";
 import { EAST, groundAt, map, on34th, openSpot, Solids, to34th, frontOf } from "./map";
 import { Bulbs, HOLIDAY, LAMPS, makeMaterials, SignPainter, SKY, uniforms, type Materials } from "./materials";
@@ -189,6 +190,9 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   for (const c of crowd) scene.add(c.figure.group);
 
   const sound = new Sound();
+  const kinetics = new Kinetics(mats, new SignPainter(opts.fonts, aniso, 1024, 256), solids, heightAt, phone ? 65 : 95);
+  kinetics.onBell = () => sound.play("bike");
+  scene.add(kinetics.group);
   const duckpins = new Duckpins(
     mats,
     (text, done) => {
@@ -220,6 +224,33 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const stick = { x: 0, y: 0 };
   const keys = new Set<string>();
   const look = { idle: 9 };
+
+  /** What you're a passenger on, and how long you've been up there. */
+  let ride: (typeof kinetics.rides)[number] | null = null;
+  let aboard = 0;
+  const tell = () => ride && opts.onSay(`Riding ${ride.name}`, ride.lines[ride.said++ % ride.lines.length]);
+  const hopOn = (v: NonNullable<typeof ride>) => {
+    if (bowling) leaveLane();
+    ride = v;
+    aboard = 0;
+    target = null;
+    speed = 0;
+    look.idle = 9;
+    sound.play("bike");
+    tell();
+  };
+  const hopOff = () => {
+    if (!ride) return;
+    // On the curb side, clear of whatever is parked there.
+    const { x, z, heading: h } = ride;
+    const o = ride.entry.wide + 1;
+    ride = null;
+    const spot = openSpot(solids, x - Math.cos(h) * o, z + Math.sin(h) * o);
+    pos.set(spot.x, heightAt(spot.x, spot.z), spot.z);
+    heading = h;
+  };
+  const off: Spot = { x: 0, z: 0, r: 1, label: () => "Hop off", act: hopOff };
+  const boarding = new Map(kinetics.rides.map((v): [typeof v, Spot] => [v, { x: 0, z: 0, r: 1, label: () => `Hop on ${v.name}`, act: () => hopOn(v) }]));
 
   const setBowling = (on: boolean) => {
     bowling = on;
@@ -300,16 +331,16 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   function placeCamera(dt: number, snap = false) {
     const hair = hon.hairHeight;
     focus.set(pos.x, pos.y + 1.62 + hair * 0.35, pos.z);
-    const want = room ? (camera.aspect < 0.8 ? 5.4 : 4.3) + hair * 0.3 : (camera.aspect < 0.8 ? 6.2 : 5) + hair * 0.9;
+    const want = room ? (camera.aspect < 0.8 ? 5.4 : 4.3) + hair * 0.3 : ride ? (camera.aspect < 0.8 ? 10 : 8) + hair * 0.6 : (camera.aspect < 0.8 ? 6.2 : 5) + hair * 0.9;
     let free = want;
     // Indoors the near wall just isn't drawn, so the camera can stand behind it.
-    if (!room) for (let d = 0.8; d <= want; d += 0.4)
+    if (!room && !ride) for (let d = 0.8; d <= want; d += 0.4)
       if (walls.hits(pos.x - Math.sin(yaw) * Math.cos(pitch) * d, pos.z - Math.cos(yaw) * Math.cos(pitch) * d, 0.35)) {
         free = Math.max(1.6, d - 0.6);
         break;
       }
     // Nor with a telephone pole against the lens.
-    if (!room && solids.occupied(pos.x - Math.sin(yaw) * free, pos.z - Math.cos(yaw) * free, 0.7) && pitch < 0.35) free = Math.max(1.6, free - 1.7);
+    if (!room && !ride && solids.occupied(pos.x - Math.sin(yaw) * free, pos.z - Math.cos(yaw) * free, 0.7) && pitch < 0.35) free = Math.max(1.6, free - 1.7);
     reach = snap || free < reach ? free : reach + (free - reach) * Math.min(1, dt * 3);
     eye.set(focus.x - Math.sin(yaw) * Math.cos(pitch) * reach, focus.y + Math.sin(pitch) * reach + (room ? 0.25 : 0.5), focus.z - Math.cos(yaw) * Math.cos(pitch) * reach);
     eye.y = Math.max(eye.y, slope(eye.x, eye.z) + 0.55);
@@ -317,6 +348,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     focus.x += Math.sin(yaw) * ahead;
     focus.z += Math.cos(yaw) * ahead;
     // Look up a hill or down it.
+    if (ride) focus.y -= camera.aspect < 0.8 ? 2.4 : 1.7;
     focus.y += (room ? (camera.aspect < 0.8 ? -1 : -0.4) : 0.35) + THREE.MathUtils.clamp(slope(pos.x + Math.sin(yaw) * 5, pos.z + Math.cos(yaw) * 5) - slope(pos.x, pos.z), -1, 1) * 0.55;
     // Over the shoulder, so the hair is not in front of whoever you walk up to.
     const shoulder = room && camera.aspect >= 0.8 ? 1.15 : Math.min(0.85, reach * 0.16);
@@ -350,7 +382,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     if (keys.has("KeyA") || keys.has("ArrowLeft")) fx -= 1;
     if (keys.has("KeyD") || keys.has("ArrowRight")) fx += 1;
     let push = Math.min(1, Math.hypot(fx, fy));
-    const free = playing && intro >= 1 && !paused && !bowling;
+    const free = playing && intro >= 1 && !paused && !bowling && !ride;
     if (!free) push = 0;
     let want = 0;
     if (push > 0.08) {
@@ -389,10 +421,33 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     }
     duckpins.update(dt);
 
-    pos.y += (heightAt(pos.x, pos.z) - pos.y) * Math.min(1, dt * 14);
+    if (!room) {
+      kinetics.update(t, dt, free ? pos : null, pos);
+      if (free) {
+        kinetics.resolve(pos, RADIUS);
+        solids.resolve(pos, RADIUS);
+      }
+    }
+    if (ride) {
+      pos.copy(kinetics.seat(ride));
+      // Her feet are where her position is, and she is sitting down.
+      pos.y -= 0.66;
+      heading = ride.heading;
+      if (look.idle > 1.2) {
+        // From a little to one side, to see what she's sitting on.
+        yaw = turnTo(yaw, heading + 0.42, Math.min(1, dt * 1.6));
+        pitch += (0.24 - pitch) * Math.min(1, dt * 1.5);
+      }
+      if (!paused) aboard += dt;
+      if (aboard > 13 && ride.said < ride.lines.length) {
+        aboard = 0;
+        tell();
+      }
+    } else pos.y += (heightAt(pos.x, pos.z) - pos.y) * Math.min(1, dt * 14);
     hon.group.position.copy(pos);
     hon.group.rotation.y = heading;
-    hon.animate(dt, speed / WALK, playing && intro < 1);
+    if (ride) hon.perch(dt, t);
+    else hon.animate(dt, speed / WALK, playing && intro < 1);
     crown.rotation.y = t;
 
     if (room) indoors(room, t, dt);
@@ -409,6 +464,12 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
           best = s;
         }
       }
+    }
+    // A ride won't wait, so it comes before anything that will.
+    if (ride) best = paused ? null : off;
+    else if (free && !room) {
+      const n = kinetics.near(pos.x, pos.z);
+      if (n && n.d < 2.6) best = boarding.get(n.ride)!;
     }
     const label = best?.label() ?? "";
     if (best !== current || label !== currentLabel) {
@@ -463,10 +524,13 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       const away = Math.hypot(x - pos.x, z - pos.z);
       c.figure.group.visible = away < 80;
       if (away > 80) continue;
-      // Neighbors step around you.
+      // Neighbors step around you, and out of the way of a crocodile.
       const [ux, uz] = [(c.b.x - c.a.x) / c.length, (c.b.z - c.a.z) / c.length];
       const off = (pos.x - x) * -uz + (pos.z - z) * ux;
-      c.side += (Math.max(0, 1.2 - away) * -Math.sign(off || 1) - c.side) * Math.min(1, dt * 4);
+      let step = Math.max(0, 1.2 - away) * -Math.sign(off || 1);
+      const n = kinetics.near(x, z);
+      if (n && n.d < 0.7) step = (0.7 - n.d) * Math.sign(n.dx * -uz + n.dz * ux || 1);
+      c.side += (step - c.side) * Math.min(1, dt * 4);
       const [px, pz] = [x - uz * c.side, z + ux * c.side];
       c.figure.group.position.set(px, heightAt(px, pz), pz);
       c.figure.group.rotation.y = Math.atan2(ux * c.dir, uz * c.dir);
@@ -706,6 +770,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     placeCamera(0, true);
   };
   const stepOut = () => {
+    ride = null;
     if (!room) return;
     restoreLight();
     scene.add(hon.group);
@@ -782,12 +847,23 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     },
     inside: () => (room ? outside!.id : null),
     travel(id: string) {
+      const v = kinetics.rides.find((q) => q.id === id);
+      if (v) {
+        if (intro < 1) arriveNow();
+        teleport(v.x, v.z, v.heading);
+        hopOn(v);
+        yaw = v.heading + 0.42;
+        step(0);
+        placeCamera(0, true);
+        return;
+      }
       const s = STOPS.find((q) => q.id === id);
       if (!s) return;
       if (intro < 1) arriveNow();
       teleport(s.x, s.z, s.heading);
     },
     where: () => (room && outside ? { x: outside.x, z: outside.z, heading: outside.heading } : { x: pos.x, z: pos.z, heading }),
+    rides: () => kinetics.rides.map(({ id, x, z }) => ({ id, x, z })),
     flamingosLeft: () => flamingos.filter((f) => !f.found).map((f) => ({ x: f.x, z: f.z })),
     /** For tests: stop the clock, then advance it by hand. */
     debug: {
@@ -802,6 +878,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       solids,
       flamingos,
       neighbors,
+      kinetics,
       spots,
       camera,
       /** Builds everything, for a look round. */

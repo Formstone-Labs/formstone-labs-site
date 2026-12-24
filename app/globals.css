@@ -721,6 +721,9 @@ body {
 .stop.project::before {
   background: #d8528c;
 }
+.stop.ride::before {
+  background: #ff5fa2;
+}
 .stop:hover {
   text-decoration: underline;
   text-underline-offset: 4px;

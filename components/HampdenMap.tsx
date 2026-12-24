@@ -1,7 +1,8 @@
+import { RACE_URL, RIDES } from "@/lib/race";
 import { map } from "./world/map";
 import { STOPS } from "./world/layout";
 
-type Props = { you: { x: number; z: number; heading: number }; onGo: (id: string) => void };
+type Props = { you: { x: number; z: number; heading: number; rides: { id: string; x: number; z: number }[] }; onGo: (id: string) => void };
 
 const [X0, Z0, X1, Z1] = map.bounds;
 const ring = (p: number[]) => `M${p.join(" ")}Z`;
@@ -43,6 +44,9 @@ export function HampdenMap({ you, onGo }: Props) {
         {STOPS.map((s) => (
           <circle key={s.id} cx={s.x * 10} cy={s.z * 10} r={s.kind === "project" ? 52 : 80} fill={s.kind === "project" ? "#ffc93c" : "#1b6b66"} stroke="#fff" strokeWidth="18" />
         ))}
+        {you.rides.map((r) => (
+          <circle key={r.id} cx={r.x * 10} cy={r.z * 10} r="62" fill="#ff5fa2" stroke="#fff" strokeWidth="18" />
+        ))}
         <g transform={`translate(${you.x * 10} ${you.z * 10}) rotate(${180 - (you.heading * 180) / Math.PI})`}>
           <path d="M0 -190 L130 140 L0 66 L-130 140 Z" fill="#26408f" stroke="#fff" strokeWidth="30" strokeLinejoin="round" />
         </g>
@@ -66,6 +70,22 @@ export function HampdenMap({ you, onGo }: Props) {
             </ul>
           </section>
         ))}
+        <section>
+          <h3>Out for a ride</h3>
+          <ul>
+            {RIDES.map((r) => (
+              <li key={r.id}>
+                <button type="button" className="stop ride" onClick={() => onGo(r.id)}>
+                  Hop on {r.name}
+                </button>
+              </li>
+            ))}
+          </ul>
+          <p className="credit">
+            Our salute to the sculptures of the <a href={RACE_URL}>Baltimore Kinetic Sculpture Race</a>, which the American Visionary Art Museum
+            holds every May. They’re drawn from descriptions, and the rowhouse is our own.
+          </p>
+        </section>
       </div>
     </>
   );
