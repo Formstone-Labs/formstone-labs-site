@@ -21,6 +21,7 @@ from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box, shap
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
+from records import download_records, look_up
 from corrections import CLOSED, CROSS, DOORS, EAVES, FLOORS, GONE, LANDMARKS, LIKE, LOWER, PITCHED, PORCH, SHOPS, SHUT, STRAIGHT, about
 from facades import recorded
 from lidar import Survey, download as download_lidar
@@ -176,6 +177,7 @@ points = download_lidar(
     lambda lon, lat: ((lon - ORIGIN[0]) * KX, (ORIGIN[1] - lat) * KZ),
 )
 survey = Survey(points, GROUND, solid, unary_union([road, walk, alley]))
+records = download_records(os.path.join(CACHE, "records.json"), BBOX[0], BBOX[1], BBOX[2], BBOX[3])
 addresses = {}
 for q, a in doors:
     i = tree.nearest(q)
@@ -530,6 +532,11 @@ for index, b in enumerate(out_buildings):
     b["f"] = int(told) if told and 2.5 < tall / told < 5 else sum(tall > v for v in (0, 5.6, 9.55, 12.9, 16, 19.5))
     at = addresses.get(index, [])
     known = about(LANDMARKS, at) or {}
+    held = next((r for r in (look_up(records, *a) for a in at) if any(r)), (None, None))
+    if held[1] and 2.4 < tall / held[1] < 5.3:
+        b["f"] = held[1]
+    if held[0]:
+        b["m"] = held[0]
     b["f"] = known.get("f") or about(FLOORS, at) or b["f"]
     b.update({k: v for k, v in known.items() if k in "vn"})
     if "tower" in got and known.get("v") == "tower":
