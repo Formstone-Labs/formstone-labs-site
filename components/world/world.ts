@@ -20,6 +20,7 @@ type Tile = {
   group?: THREE.Group;
   furniture?: THREE.Group;
   detail?: THREE.Group;
+  close?: boolean;
 };
 
 /**
@@ -147,6 +148,12 @@ export class World {
       const d = this.distance(t, x, z);
       t.group.visible = d < FAR;
       t.furniture!.visible = d < 150;
+      const close = d < 30;
+      if (t.close !== close) {
+        t.close = close;
+        for (const o of t.furniture!.children) if (o.name) o.visible = (o.name === "near") === close;
+        changed = true;
+      }
       if (!t.detail && t.near.length && d < this.reach && quota > 0) {
         quota--;
         const kit = this.kit();

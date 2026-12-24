@@ -12,11 +12,35 @@ export type Building = {
   far?: 1;
   /** Front yard depth in decimetres. */
   y?: number;
+  /** Ground at the front door, in centimetres above the middle of 34th. Heights below are from here. */
+  g: number;
+  /** Top of the front wall. */
+  h: number;
+  /** Slices of the building with a flat roof each: outline, height at each corner, and where each wall starts (-1 the ground, -2 hidden). */
+  a: [ring: number[], tops: number[], feet: number[]][];
+  /** A pitched roof: 1 when the gable faces the street, 2 when the eaves do. Then the ridge height. */
+  t?: [1 | 2, number];
+  /** Porch: how far back the wall is, height of its roof (0 if none), and how far it sticks out past the footprint. */
+  o?: number[];
+  /** Houses built as one row share a number. */
+  r?: number;
+  /** What the wall is made of, where it is on record. */
+  m?: "brick" | "frame" | "formstone" | "stucco" | "stone" | "concrete";
+  /** A bay window: 1 where one is on record, or a rounded one the map shows, as its middle along the front, width and depth in centimetres. */
+  b?: 1 | [number, number, number];
+  /** A landmark with a look of its own. */
+  v?: "tower" | "gable" | "portico" | "castle" | "bank";
+  /** Its tower: along the front, back from it, and how high, in centimetres. */
+  w?: number[];
   n?: string;
+  /** Shut for now. */
+  q?: 1;
   s?: Shop[];
 };
 export type Triangles = { p: number[]; i: number[] };
 type Baked = {
+  hill: { at: number[]; step: number; w: number; h: number; d: string };
+  yard: Triangles;
   release: string;
   bounds: number[];
   streets: { n: string; w: number; p: number[] }[];
@@ -34,6 +58,36 @@ type Baked = {
   edges: number[][];
 };
 export const map = data as unknown as Baked;
+
+/** The lie of the land from the laser survey, in metres above the middle of 34th. */
+export const HILL = (() => {
+  const { at, step, w, h, d } = map.hill;
+  const raw = atob(d);
+  const y = new Float32Array(w * h);
+  let first = 0;
+  for (let i = 0; i < h; i++) {
+    let v = first;
+    for (let j = 0; j < w; j++) {
+      v += (raw.charCodeAt(i * w + j) << 24) >> 24;
+      if (!j) first = v;
+      y[i * w + j] = v / 20;
+    }
+  }
+  return { x: at[0] / 10, z: at[1] / 10, step: step / 10, w, h, y };
+})();
+export function groundAt(x: number, z: number) {
+  // Called a few million times while the ground is laid, so no arrays here.
+  const w = HILL.w;
+  const y = HILL.y;
+  const u = Math.max(0, Math.min(w - 1.001, (x - HILL.x) / HILL.step));
+  const v = Math.max(0, Math.min(HILL.h - 1.001, (z - HILL.z) / HILL.step));
+  const i = v | 0;
+  const j = u | 0;
+  const a = u - j;
+  const k = i * w + j;
+  const top = y[k] + (y[k + 1] - y[k]) * a;
+  return top + (y[k + w] + (y[k + w + 1] - y[k + w]) * a - top) * (v - i);
+}
 
 const [bx0, bz0, bx1, bz1] = map.bounds.map((v) => v / 10);
 export const BOUNDS = { x0: bx0 + 8, z0: bz0 + 8, x1: bx1 - 6, z1: bz1 - 8 };
@@ -178,3 +232,13 @@ export function openSpot(solids: Solids, x: number, z: number) {
     }
   return { x, z };
 }
+
+/** Ground in front of a door, which posts and trees keep off. */
+const doors = map.buildings.flatMap((b) => (b.far || !b.e.includes("2") ? [] : [{ ...edgeOf(b, b.e.indexOf("2")), wide: b.k || b.v ? 1.8 : 1.15, deep: b.k || b.v ? 13 : 5 }]));
+export const blocksDoor = (x: number, z: number) =>
+  doors.some((f) => {
+    if (Math.abs(x - f.x) > 14 || Math.abs(z - f.z) > 14) return false;
+    const out = (x - f.x) * f.nx + (z - f.z) * f.nz;
+    return out > -0.5 && out < f.deep && Math.abs((x - f.x) * f.nz - (z - f.z) * f.nx) < f.wide;
+  });
+for (const k of ["trees", "lamps", "poles"] as const) map[k] = map[k].filter(([x, z]) => !blocksDoor(x / 10, z / 10));

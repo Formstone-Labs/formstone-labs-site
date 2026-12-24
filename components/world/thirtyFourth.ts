@@ -1,24 +1,34 @@
 import * as THREE from "three";
 import { projects, studio, vacancy } from "@/lib/content";
 import { at, ball, cone, cyl, frame, ID, pick, seeded, torus, type V3 } from "./build";
-import { dress, planOf, shell, trimmings, type Kit, type Plan } from "./houses";
-import { ALONG, frontOf, lotOf, map, type Side } from "./map";
+import { dress, footing, frameOf, planOf, shell, trimmings, type Kit, type Plan } from "./houses";
+import { ALONG, groundAt, map, on34th, to34th, type Side } from "./map";
 import { HOLIDAY } from "./materials";
 
 /** Local frame of the lit block: x east along the street, z south across it. */
 export const BLOCK = frame(0, 0, 0, -ALONG.z, ALONG.x);
 
+/** Height of the street, so many metres along the block. */
+const onBlock = (along: number) => {
+  const p = on34th(along, 0);
+  return groundAt(p.x, p.z);
+};
+
 type Yard = {
   kit: Kit;
   m: THREE.Matrix4;
   p: Plan;
-  north: boolean;
   /** Width of the house, and how far the porch or bay comes out. */
   w: number;
   out: number;
   /** Middle of the yard, clear of the steps. */
   side: number;
-  solid: (x: number, o: number, r: number) => void;
+  /** Front edge of the porch roof: where a name in lights goes. */
+  brow: number;
+  lip: number;
+  /** A frame standing on the yard. `o` is how far out from the porch. */
+  yard: (x: number, o?: number) => THREE.Matrix4;
+  solid: (x: number, r: number) => void;
 };
 
 const homes = [...projects, studio, vacancy];
@@ -27,12 +37,9 @@ export const LIT = new Set([...map.lots.north, ...map.lots.south]);
 
 export function dressHouses() {
   const r = seeded(1947);
-  map.lots.north.forEach((id, i) => i && dress(id, { porch: 2.1, floors: 3, awning: null, trim: pick(r, ["#f6f0e6", "#f6f0e6", "#e6ddcd", "#2c5c52", "#7a3030"]) }));
-  map.lots.south.forEach((id, i) => i && dress(id, { porch: 0, bay: 0.75, floors: 2, awning: null }));
+  for (const id of LIT) dress(id, { awning: null, trim: pick(r, ["#f6f0e6", "#f6f0e6", "#e6ddcd", "#2c5c52", "#7a3030"]) });
   const at = (side: Side, index: number) => map.lots[side][index];
   for (const h of homes) {
-    const id = at(h.house.side, h.house.index);
-    const base = h.house.side === "north" ? { porch: 2.1, floors: 3, awning: null } : { porch: 0, bay: 0.75, floors: 2, awning: null };
     const look =
       h.id === studio.id
         ? { surface: "formstone" as const, tint: "#fff6ea", door: "#7a3030", trim: "#f6f0e6" }
@@ -45,7 +52,7 @@ export function dressHouses() {
               : h.id === "avhana-health"
                 ? { surface: "formstone" as const, tint: "#eef2e6", trim: "#2c6a5c", door: "#1d6e4c" }
                 : {};
-    dress(id, { ...base, ...look });
+    dress(at(h.house.side, h.house.index), { awning: null, ...look });
   }
 }
 
@@ -211,11 +218,11 @@ const LOGO = ["#c4a67d", "#8b8178", "#a69882", "#9b9b82", "#b8a88a", "#7a7268"];
 /** The project houses, each dressed for what it makes. */
 const displays: Record<string, (y: Yard) => void> = {
   "lunchbox-league": (y) => {
-    const { kit, m, side, solid } = y;
+    const { kit, m, side, solid, yard } = y;
     outline(y, ["#ff3b4e", "#ffc93c"]);
     // A lunchbox big enough for a rowhouse.
     const { plain } = kit.batches;
-    const b = at(m, side, 0.05, 3.15, 1, 0.16 * Math.sign(-side));
+    const b = at(yard(side), 0, 0, 0, 1, 0.16 * Math.sign(-side));
     const teal = "#17a59b";
     plain.box(b, [-0.98, 0, -0.38], [0.98, 0.88, 0.38], teal);
     plain.box(b, [-1.0, 0.86, -0.4], [1.0, 0.93, 0.4], "#fff6e4");
@@ -235,31 +242,31 @@ const displays: Record<string, (y: Yard) => void> = {
     for (const s of [-1, 1]) plain.box(b, [s * 0.55 - 0.09, 0.76, 0.38], [s * 0.55 + 0.09, 1.02, 0.45], "#ffc93c");
     star(kit, b, 0, 0.43, 0.42, 0.3, "#ffe28a");
     kit.bulbs.line(b, [[-0.96, 0.05, 0.42], [0.96, 0.05, 0.42], [0.96, 0.82, 0.42], [-0.96, 0.82, 0.42], [-0.96, 0.05, 0.42]], "#ff5fa2", { gap: 0.16, size: 0.2 });
-    const a = at(m, side + Math.sign(-side) * 1.42, 0.05, 3.45);
+    const a = yard(side + Math.sign(-side) * 1.36, 1.25);
     plain.shape(ball(26), at(a, 0, 0.27, 0, [0.3, 0.27, 0.3]), "#dc2238");
     plain.shape(cyl(0.7, 8), at(a, 0.02, 0.57, 0, [0.022, 0.18, 0.022], 0, -0.25), "#4a3327");
     plain.shape(ball(12), at(a, 0.12, 0.6, 0, [0.11, 0.022, 0.055], 0, 0.35), "#3c9a4e");
-    solid(side, 3.15, 1);
-    marquee(kit, m, "Lunchbox League", 3.72, 2.3, { bg: "#c2313f" });
+    solid(side, 1);
+    marquee(kit, m, "Lunchbox League", y.brow, y.lip, { bg: "#c2313f" });
   },
   "indicator-health": (y) => {
-    const { kit, m, side, solid, p } = y;
+    const { kit, m, side, solid, p, yard } = y;
     outline(y, ["#3aa0ff", "#ffffff"]);
     // A pulse across the roofline, and a bar chart made of Christmas trees.
     const h = p.h + 0.75;
     kit.bulbs.line(m, [[-2, h, 0.3], [-0.95, h, 0.3], [-0.66, h + 0.35, 0.3], [-0.36, h - 0.35, 0.3], [0, h + 1.4, 0.3], [0.36, h - 0.55, 0.3], [0.66, h + 0.25, 0.3], [0.95, h, 0.3], [2, h, 0.3]], "#ff4a6a", { gap: 0.1, size: 0.3 });
     const s = -Math.sign(side);
-    [0.85, 1.4, 2.05].forEach((t, i) => tree(kit, at(m, side + s * (i - 1) * 0.82, 0.05, 1.75), t, ["#3aa0ff", "#31e07a", "#ffc93c"][i]));
-    solid(side, 1.75, 1.05);
-    marquee(kit, m, "Indicator Health", 3.22, 0.98, { bg: "#26408f" });
+    [0.85, 1.4, 2.05].forEach((t, i) => tree(kit, yard(side + s * (i - 1) * 0.82), t, ["#3aa0ff", "#31e07a", "#ffc93c"][i]));
+    solid(side, 1.05);
+    marquee(kit, m, "Indicator Health", y.brow, y.lip, { bg: "#26408f" });
   },
   "avhana-health": (y) => {
-    const { kit, m, side, solid, p } = y;
+    const { kit, m, side, solid, p, yard } = y;
     outline(y, ["#31e07a", "#ffffff"]);
-    kit.bulbs.line(m, [[-1, p.h - 2.1, 0.45], [-0.25, p.h - 2.85, 0.45], [1.25, p.h - 0.95, 0.45]], "#31e07a", { gap: 0.1, size: 0.36 });
+    kit.bulbs.line(m, [[-1, p.h + 0.9, 0.3], [-0.25, p.h + 0.2, 0.3], [1.25, p.h + 2, 0.3]], "#31e07a", { gap: 0.1, size: 0.36 });
     // Realtor's sign.
     const { plain, signs } = kit.batches;
-    const s = at(m, side - 0.25, 0.05, 3.2);
+    const s = yard(side - 0.25);
     plain.box(s, [-0.74, 0, -0.045], [-0.65, 1.9, 0.045], "#f6f0e6");
     plain.box(s, [-0.74, 1.72, -0.04], [1.08, 1.8, 0.04], "#f6f0e6");
     plain.shape(ball(12), at(s, -0.695, 1.94, 0, 0.065), "#f6f0e6");
@@ -278,11 +285,11 @@ const displays: Record<string, (y: Yard) => void> = {
       c.fillText("Amalgam Rx, 2021", w / 2, 248, w - 36);
     });
     for (const f of [s, at(s, 0.24 * 2, 0, 0, 1, Math.PI)]) signs.quad(f, [-0.52, 0.5, 0.02], [1.0, 0.5, 0.02], [1.0, 1.56, 0.02], [-0.52, 1.56, 0.02], "#ffffff", uv);
-    solid(side - 0.1, 3.2, 0.7);
-    marquee(kit, m, "Avhana Health", 3.72, 2.3, { bg: "#1b6b66" });
+    solid(side - 0.1, 0.7);
+    marquee(kit, m, "Avhana Health", y.brow, y.lip, { bg: "#1b6b66" });
   },
   [studio.id]: (y) => {
-    const { kit, m, side, solid, p } = y;
+    const { kit, m, side, solid, p, yard } = y;
     outline(y, "#ffd98a");
     // The logo, as nine panes with six of them lit.
     const { glow, plain } = kit.batches;
@@ -296,13 +303,13 @@ const displays: Record<string, (y: Yard) => void> = {
       glow.box(m, [x0, y0, -0.3], [x0 + c, y0 + c, -0.2], new THREE.Color(LOGO[i]).multiplyScalar(1.25));
       kit.bulbs.line(m, [[x0, y0, -0.17], [x0 + c, y0, -0.17], [x0 + c, y0 + c, -0.17], [x0, y0 + c, -0.17], [x0, y0, -0.17]], "#ffdca0", { gap: 0.145, size: 0.18 });
     });
-    tree(kit, at(m, side, 0.05, 3.2), 2.3, ["#ffd98a", "#ff5fa2"]);
-    solid(side, 3.2, 0.6);
-    marquee(kit, m, studio.name, 3.72, 2.3, { bg: "#7a3030", fg: "#ffe2a8" });
+    tree(kit, yard(side), 2.3, ["#ffd98a", "#ff5fa2"]);
+    solid(side, 0.6);
+    marquee(kit, m, studio.name, y.brow, y.lip, { bg: "#7a3030", fg: "#ffe2a8" });
   },
-  [vacancy.id]: ({ kit, m, side, solid }) => {
+  [vacancy.id]: ({ kit, side, solid, yard }) => {
     const { plain, signs } = kit.batches;
-    const s = at(m, side, 0.05, 1.7);
+    const s = yard(side);
     for (const x of [-1, 1]) plain.box(s, [x * 0.86 - 0.04, 0, -0.05], [x * 0.86 + 0.04, 1.75, 0.05], "#f6f0e6");
     const uv = kit.painter.paint(420, 248, (c) => {
       c.scale(0.75, 0.75);
@@ -324,29 +331,34 @@ const displays: Record<string, (y: Yard) => void> = {
     signs.quad(s, [-0.95, 0.63, 0.06], [0.95, 0.63, 0.06], [0.95, 1.73, 0.06], [-0.95, 1.73, 0.06], "#ffffff", uv);
     // One bulb, so you can read it.
     kit.bulbs.add(s, 0, 2, 0.2, "#ffe2b0", 0.8);
-    solid(side, 1.7, 0.9);
+    solid(side, 0.9);
   },
 };
 
-/** The 700 block. Porches on the north side and bay windows on the south, as in life. */
+/** The 700 block: tall houses up on a bank on the north side, low ones on the south, as in life. */
 export function thirtyFourthStreet(kit: Kit) {
   const r = seeded(1948);
   const names = new Map(homes.map((p) => [p.house.side + p.house.index, p.id]));
   let theme = 0;
   for (const side of ["north", "south"] as const) {
-    const north = side === "north";
     map.lots[side].forEach((lot, i) => {
-      const f = frontOf(lotOf({ side, index: i }));
-      const m = frame(f.x, 0, f.z, f.nx, f.nz);
+      const b = map.buildings[lot];
       const p = planOf(lot);
+      const f = p.front!;
+      const m = frameOf(lot);
+      const y0 = footing(m);
       shell(kit, lot);
       trimmings(kit, lot);
-      const wide = f.w > 8;
+      const out = p.porch;
+      const deep = (b.y ?? 0) / 10 + (b.o?.[0] ?? 0) / 100 - out;
+      const o = out + Math.min(1.25, deep * 0.5);
+      const yard = (dx: number, q = o - out) => at(m, dx, y0(dx, out + q) + 0.12, out + q);
       const y: Yard = {
-        kit, m, p, north, w: f.w,
-        out: north ? p.porch : (p.bay ?? 0),
-        side: -p.flip * (north ? 0.95 : 0.78),
-        solid: (x, o, rad) => {
+        kit, m, p, w: f.w, out, yard,
+        side: -p.flip * Math.min(0.95, f.w * 0.22),
+        brow: out ? p.eave - 0.12 : p.base + 2.9,
+        lip: out + 0.36,
+        solid: (x, rad) => {
           const e = m.elements;
           kit.solids.post(e[0] * x + e[8] * o + e[12], e[2] * x + e[10] * o + e[14], rad);
         },
@@ -357,50 +369,35 @@ export function thirtyFourthStreet(kit: Kit) {
         if (show) return show(y);
         // A project without a display of its own still gets its name in lights.
         outline(y, HOLIDAY);
-        return marquee(kit, m, projects.find((q) => q.id === id)!.name, north ? 3.72 : 3.22, north ? 2.3 : 0.98);
+        return marquee(kit, m, projects.find((q) => q.id === id)!.name, y.brow, y.lip);
       }
+      const tall = p.floors > 2;
       const pair = pick(r, [HOLIDAY, ["#ff3b4e", "#31e07a"], ["#ff3b4e", "#ffffff"], ["#ffd98a"], ["#3aa0ff", "#ffffff"], ["#ff5fa2", "#31e07a"]]);
       outline(y, pair);
-      if (wide) {
-        for (let k = 1; k < p.floors + 1; k++) swag(y, k * 3 + 0.5, 0.3, k % 2 ? HOLIDAY : ["#ffd98a"], 7);
-        const n = Math.floor(f.w / 5.2);
-        for (let k = 0; k < n; k++) {
-          const x = ((k + 0.5) / n - 0.5) * f.w;
-          star(kit, m, x, p.h + 0.9, 0.2, 0.75, ["#ffe28a", "#ff5fa2", "#3aa0ff"][k % 3]);
-          if (north && Math.abs(x) > 2) {
-            if (k % 2) snowman(kit, at(m, x, 0.05, 1.3), pick(r, ["#d4213a", "#1f8a5c"]));
-            else tree(kit, at(m, x, 0.05, 1.3), 2, HOLIDAY);
-            y.solid(x, 1.3, 0.55);
-          }
-        }
-        return;
-      }
-      if (north) swag(y, 3.38, 2.26, pick(r, [HOLIDAY, ["#ffd98a"], ["#ff5fa2"]]));
-      else swag(y, 3.5, 0.82, pair, 2);
-      const o = north ? 3.15 : 1.75;
-      const up = north ? 6.6 : p.h + 0.9;
-      const face = north ? 0.5 : 0.35;
+      if (out) swag(y, p.eave, out + 0.25, pick(r, [HOLIDAY, ["#ffd98a"], ["#ff5fa2"], pair]));
+      else swag(y, p.base + 3, 0.3, pair, 2);
+      // Middle of the wall above the porch, or up on the roof of a low house.
+      const up = tall ? p.base + p.story * 2 - 0.1 : p.h + 0.9;
+      const face = 0.42;
       const s = y.side;
-      const yard = (dx: number) => at(m, dx, 0.05, o);
       switch (theme++ % 11) {
         case 0:
-          if (north) hubcapTree(kit, at(m, s, 0.05, o + 0.1, 0.72));
-          else hubcapTree(kit, at(m, s, 0.05, o, 0.62));
-          y.solid(s, o, 0.8);
+          hubcapTree(kit, at(yard(s), 0, 0, 0, 0.66));
+          y.solid(s, 0.8);
           break;
         case 1:
           snowman(kit, yard(s));
-          snowman(kit, at(yard(s), -Math.sign(s) * -0.72, 0, 0.12, 0.62), "#1f8a5c");
-          y.solid(s, o, 0.62);
+          snowman(kit, at(yard(s + Math.sign(s) * -0.72), 0, 0, 0.12, 0.62), "#1f8a5c");
+          y.solid(s, 0.62);
           break;
         case 2:
-          star(kit, m, 0, up + (north ? 0.6 : 0.4), face, 1.15, "#ffe28a");
-          star(kit, m, 0, up + (north ? 0.6 : 0.4), face, 0.7, "#ff5fa2");
+          star(kit, m, 0, up + 0.5, face, 1.15, "#ffe28a");
+          star(kit, m, 0, up + 0.5, face, 0.7, "#ff5fa2");
           tree(kit, yard(s), 1.9);
-          y.solid(s, o, 0.55);
+          y.solid(s, 0.55);
           break;
         case 3:
-          crab(kit, m, 0, north ? 6.3 : p.h + 0.85, face);
+          crab(kit, m, 0, up, face);
           candyCane(kit, yard(s - 0.5));
           candyCane(kit, yard(s + 0.35));
           break;
@@ -408,15 +405,15 @@ export function thirtyFourthStreet(kit: Kit) {
           for (let k = 0; k < 3; k++) candyCane(kit, yard(s - 0.75 + k * 0.62), 0.95 + (k % 2) * 0.45);
           break;
         case 5:
-          menorah(kit, m, 0, north ? 5.5 : p.h + 0.6, face);
+          menorah(kit, m, 0, up - 0.3, face);
           break;
         case 6: {
-          const cy = north ? 6.9 : p.h + 1.25;
+          const cy = up + 0.35;
           kit.bulbs.ring(m, 0, cy, face, 1.15, "#ffffff", 0, Math.PI * 2, 0.11);
           kit.bulbs.line(m, [[0, cy + 1.15, face], [0, cy - 1.15, face]], "#ffffff", { gap: 0.12, size: 0.22 });
           for (const q of [-1, 1]) kit.bulbs.line(m, [[0, cy, face], [q * 0.81, cy - 0.81, face]], "#ffffff", { gap: 0.12, size: 0.22 });
           tree(kit, yard(s), 1.7, "#ffffff");
-          y.solid(s, o, 0.5);
+          y.solid(s, 0.5);
           break;
         }
         case 7:
@@ -426,36 +423,42 @@ export function thirtyFourthStreet(kit: Kit) {
             kit.bulbs.add(m, x, yy + 0.35, face, "#ffe9a0", 0.24);
           }
           snowman(kit, yard(s));
-          y.solid(s, o, 0.5);
+          y.solid(s, 0.5);
           break;
         case 8:
-          for (let q = north ? 4.1 : 3.9; q < p.h - 0.6; q += 0.42) kit.bulbs.line(m, [[-1.95, q, north ? 0.32 : 0.85], [1.95, q, north ? 0.32 : 0.85]], pair, { gap: 0.3, size: 0.2 });
+          for (let q = (out ? p.eave : 3.4) + 0.5; q < p.h - 0.6; q += 0.42) kit.bulbs.line(m, [[-f.w / 2 + 0.2, q, 0.32], [f.w / 2 - 0.2, q, 0.32]], pair, { gap: 0.3, size: 0.2 });
           break;
         case 9:
           tree(kit, yard(s - 0.55), 2.2, ["#ff5fa2"]);
           tree(kit, yard(s + 0.6), 1.4, ["#3aa0ff"]);
-          y.solid(s, o, 0.9);
+          y.solid(s, 0.9);
           break;
         default:
-          marquee(kit, m, pick(r, ["Merry Christmas, hon", "Peace on 34th", "Santa parks here"]), north ? 3.72 : 3.22, north ? 2.3 : 0.98, { bg: "#1f5a3d", w: 3.7, h: 0.72 });
+          marquee(kit, m, pick(r, ["Merry Christmas, hon", "Peace on 34th", "Santa parks here"]), y.brow, y.lip, { bg: "#1f5a3d", w: 3.7, h: 0.72 });
       }
     });
   }
 
   // Strings of lights from roof to roof.
+  const reach = (side: Side) => {
+    const l = map.lots[side].map((id) => planOf(id).front!);
+    return l.reduce((sum, f) => sum + to34th(f.x, f.z).across, 0) / l.length;
+  };
+  const [north, south] = [reach("north") + 0.35, reach("south") - 0.35];
   for (let i = 0; i <= 26; i++) {
     const x = -44 + i * 3.7;
+    const level = onBlock(x);
     const pts: V3[] = [];
     const skew = i % 3 === 2 ? 3.7 : 0;
     for (let k = 0; k <= 22; k++) {
       const t = k / 22;
-      pts.push([x + t * skew, 9.9 - 2.6 * t - Math.sin(t * Math.PI) * 1.25, -11.4 + 21.2 * t]);
+      pts.push([x + t * skew, level + 10.2 - 2.4 * t - Math.sin(t * Math.PI) * 1.5, north + (south - north) * t]);
     }
     kit.bulbs.line(BLOCK, pts, i % 4 === 1 ? ["#ffd98a"] : HOLIDAY, { gap: 0.36, size: 0.28 });
   }
   // The gateway, for people coming up from Chestnut.
   for (const [x, turn] of [[-51, Math.PI], [52.5, 0]] as const) {
-    const g = at(BLOCK, x, 0, 0, 1, turn + Math.PI / 2);
+    const g = at(BLOCK, x, onBlock(x), 0, 1, turn + Math.PI / 2);
     for (const s of [-1, 1]) {
       kit.batches.plain.shape(cyl(1, 14), at(g, s * 6, 3, 0, [0.12, 6, 0.12]), "#c2313f");
       for (let k = 0; k < 6; k++) kit.batches.plain.shape(torus(0.32, 18), at(g, s * 6, 0.6 + k * 0.95, 0, 0.12, 0, 0.35, Math.PI / 2), "#fff6e4");
@@ -473,7 +476,7 @@ export function thirtyFourthStreet(kit: Kit) {
 
 /** The New Year's pole at the Keswick end. */
 export function ballPole(kit: Kit, p: { x: number; z: number }) {
-  const m = at(ID, p.x, 0, p.z);
+  const m = at(ID, p.x, groundAt(p.x, p.z), p.z);
   const { plain } = kit.batches;
   plain.shape(cyl(0.6, 16), at(m, 0, 6.5, 0, [0.13, 13, 0.13]), "#d9deea");
   plain.box(m, [-0.62, 0, -0.62], [0.62, 0.42, 0.62], "#7a3030");

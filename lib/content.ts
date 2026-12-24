@@ -10,8 +10,8 @@ export type Project = {
 
 /**
  * Every entry here becomes a decorated house on 34th Street, a pin on the map
- * and a listing in the directory. To add a project, pick a free house (0–14 on
- * the north side, 0–11 on the south). For a custom yard display, add a case in world/thirtyFourth.ts.
+ * and a listing in the directory. To add a project, pick a free house (0–13 on
+ * the north side, 0–10 on the south). For a custom yard display, add a case in world/thirtyFourth.ts.
  */
 export const projects: Project[] = [
   {

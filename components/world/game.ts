@@ -4,14 +4,16 @@ import { NEIGHBORS } from "@/lib/neighbors";
 import { flamingoSleigh, Fireworks, sky, snowfall } from "./atmosphere";
 import { Sound } from "./audio";
 import { Batch, ID, pick, seeded } from "./build";
-import { Duckpins } from "./duckpins";
+import { Duckpins, LANE_Y } from "./duckpins";
 import { Figure, flamingoGeometry } from "./figures";
-import { lendFlamingo } from "./houses";
+import { lendFlamingo, planOf } from "./houses";
 import { FLAMINGOS } from "./flamingos";
 import { BALL_DROP, DUCKPINS, STOPS, doorstep } from "./layout";
-import { EAST, map, on34th, openSpot, Solids, to34th, frontOf } from "./map";
-import { Bulbs, HOLIDAY, makeMaterials, SignPainter, SKY, uniforms, type Materials } from "./materials";
+import { EAST, groundAt, map, on34th, openSpot, Solids, to34th, frontOf } from "./map";
+import { Bulbs, HOLIDAY, LAMPS, makeMaterials, SignPainter, SKY, uniforms, type Materials } from "./materials";
 import { along, groundHeight } from "./street";
+import { Lamps } from "./lamps";
+import { Post } from "./post";
 import { BLOCK } from "./thirtyFourth";
 import { World } from "./world";
 
@@ -34,12 +36,13 @@ const WALK = 4.6;
 const RUN = 8.2;
 const RADIUS = 0.42;
 const START_RINGS = 4;
+const BALL_TOP = groundAt(BALL_DROP.x, BALL_DROP.z) + 12.2;
 
 export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const phone = matchMedia("(pointer: coarse)").matches;
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
-  renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.18;
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: "high-performance" });
+  renderer.toneMapping = THREE.AgXToneMapping;
+  renderer.toneMappingExposure = 1.9;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFShadowMap;
   renderer.shadowMap.autoUpdate = false;
@@ -47,9 +50,9 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const scene = new THREE.Scene();
   scene.fog = new THREE.Fog(SKY.fog, uniforms.uFog.value.x, uniforms.uFog.value.y);
   const camera = new THREE.PerspectiveCamera(58, 1, 0.2, 420);
-  scene.add(new THREE.HemisphereLight("#8f9cf0", "#4c3c62", 1));
+  scene.add(new THREE.HemisphereLight("#7f8fd8", "#37303e", 0.6));
   // The moon's shadows are drawn once and kept until you have walked out of them.
-  const moon = new THREE.DirectionalLight("#b4c2ff", 1.15);
+  const moon = new THREE.DirectionalLight("#b4c6ff", 0.85);
   const MOON = new THREE.Vector3(-62, 88, -34);
   const SHADE = 58;
   moon.castShadow = true;
@@ -62,7 +65,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const shadeAround = (x: number, z: number, force = false) => {
     if (!force && Math.hypot(x - shaded.x, z - shaded.z) < 14) return;
     if (!force || Math.hypot(x - shaded.x, z - shaded.z) > 14) Object.assign(shaded, { x, z });
-    moon.target.position.set(shaded.x, 0, shaded.z);
+    moon.target.position.set(shaded.x, groundAt(shaded.x, shaded.z), shaded.z);
     moon.position.copy(moon.target.position).add(MOON);
     renderer.shadowMap.needsUpdate = true;
   };
@@ -74,14 +77,26 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   // ---- The neighborhood ----
   const aniso = Math.min(phone ? 8 : 16, renderer.capabilities.getMaxAnisotropy());
   const mats = makeMaterials(phone, aniso);
+  const lamps = new Lamps(LAMPS);
+  const post = Post.supported(renderer) ? new Post(renderer, !phone) : null;
+  if (!phone) uniforms.uMirror.value = 0.2;
+  let drawn = { calls: 0, triangles: 0 };
+  const draw = () => {
+    const { x, z } = camera.position;
+    const ahead = camera.getWorldDirection(new THREE.Vector3());
+    lamps.update(x + ahead.x * 9, z + ahead.z * 9, uniforms.uWave.value);
+    if (post) drawn = post.render(scene, camera);
+    else renderer.render(scene, camera);
+  };
   const painter = new SignPainter(opts.fonts, aniso);
   const flamingoGeo = flamingoGeometry();
   lendFlamingo(flamingoGeo);
   const solids = new Solids();
   /** Buildings only, for keeping the camera out of them. */
   const walls = new Solids();
-  const heightAt = groundHeight();
-  const world = new World(mats, painter, solids, heightAt, phone ? 34 : 60);
+  const paved = groundHeight();
+  const heightAt = (x: number, z: number) => groundAt(x, z) + paved(x, z);
+  const world = new World(mats, painter, solids, paved, phone ? 34 : 60);
   world.onChange = () => shadeAround(shaded.x, shaded.z, true);
   scene.add(world.group);
   const heavens = sky();
@@ -97,7 +112,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   });
   // Each hiding place glows a little, so a curious eye can pick it out.
   const hints = new Bulbs();
-  for (const f of flamingos) hints.add(ID, f.x, 0.8, f.z, "#ff5fa2", 1.6, -100);
+  for (const f of flamingos) hints.add(ID, f.x, heightAt(f.x, f.z) + 0.8, f.z, "#ff5fa2", 1.6, -100);
   const hintPoints = hints.points();
   hintPoints.frustumCulled = false;
   scene.add(hintPoints);
@@ -124,7 +139,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       lights.add(ID, Math.cos(a) * k, y * 0.8, Math.sin(a) * k, HOLIDAY[Math.floor(r() * 6)], 0.3, -100);
     }
     ball.add(lights.points());
-    ball.position.set(BALL_DROP.x, 12.2, BALL_DROP.z);
+    ball.position.set(BALL_DROP.x, BALL_TOP, BALL_DROP.z);
     scene.add(ball);
   }
 
@@ -164,7 +179,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   scene.add(duckpins.group);
 
   // ---- State ----
-  const pos = new THREE.Vector3(START.x, 0, START.z);
+  const pos = new THREE.Vector3(START.x, heightAt(START.x, START.z), START.z);
   let heading = START.heading;
   let yaw = START.heading;
   let pitch = 0.2;
@@ -256,13 +271,13 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
 
   let reach = 6;
   let lane = 0;
-  const laneEye = new THREE.Vector3(DUCKPINS.x - lane0.x * 4.4, 2.9, DUCKPINS.z - lane0.z * 4.4);
-  const laneAim = new THREE.Vector3(DUCKPINS.x + lane0.x * 4, -0.6, DUCKPINS.z + lane0.z * 4);
+  const laneEye = new THREE.Vector3(DUCKPINS.x - lane0.x * 4.4, LANE_Y + 2.9, DUCKPINS.z - lane0.z * 4.4);
+  const laneAim = new THREE.Vector3(DUCKPINS.x + lane0.x * 4, LANE_Y - 0.6, DUCKPINS.z + lane0.z * 4);
   const eye = new THREE.Vector3();
   const focus = new THREE.Vector3();
   function placeCamera(dt: number, snap = false) {
     const hair = hon.hairHeight;
-    focus.set(pos.x, 1.62 + hair * 0.35, pos.z);
+    focus.set(pos.x, pos.y + 1.62 + hair * 0.35, pos.z);
     const want = (camera.aspect < 0.8 ? 6.2 : 5) + hair * 0.9;
     let free = want;
     for (let d = 0.8; d <= want; d += 0.4)
@@ -274,11 +289,12 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     if (solids.occupied(pos.x - Math.sin(yaw) * free, pos.z - Math.cos(yaw) * free, 0.7) && pitch < 0.35) free = Math.max(1.6, free - 1.7);
     reach = snap || free < reach ? free : reach + (free - reach) * Math.min(1, dt * 3);
     eye.set(focus.x - Math.sin(yaw) * Math.cos(pitch) * reach, focus.y + Math.sin(pitch) * reach + 0.5, focus.z - Math.cos(yaw) * Math.cos(pitch) * reach);
-    if (eye.y < 0.4) eye.y = 0.4;
+    eye.y = Math.max(eye.y, groundAt(eye.x, eye.z) + 0.55);
     const ahead = 3;
     focus.x += Math.sin(yaw) * ahead;
     focus.z += Math.cos(yaw) * ahead;
-    focus.y += 0.35;
+    // Look up a hill or down it.
+    focus.y += 0.35 + THREE.MathUtils.clamp(groundAt(pos.x + Math.sin(yaw) * 5, pos.z + Math.cos(yaw) * 5) - groundAt(pos.x, pos.z), -1, 1) * 0.55;
     // Over the shoulder, so the hair is not in front of whoever you walk up to.
     const shoulder = Math.min(0.85, reach * 0.16);
     for (const v of [eye, focus]) {
@@ -380,10 +396,10 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     }
 
     if (!opts.reducedMotion) {
-      sleigh.position.set(Math.sin(t * 0.11) * 34, 11.6 + Math.sin(t * 0.9) * 0.18, 0);
+      sleigh.position.set(Math.sin(t * 0.11) * 34, 13.2 + Math.sin(t * 0.9) * 0.18, 0);
       sleigh.rotation.y = Math.cos(t * 0.11) > 0 ? 0 : Math.PI;
-      snow.position.set(Math.round(camera.position.x / 40) * 40, 0, Math.round(camera.position.z / 40) * 40);
-    } else sleigh.position.y = 11.6;
+      snow.position.set(Math.round(camera.position.x / 40) * 40, pos.y - 1, Math.round(camera.position.z / 40) * 40);
+    } else sleigh.position.y = 13.2;
 
     // Flamingos hop out of hiding.
     let dirty = false;
@@ -413,7 +429,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
 
     if (drop >= 0) {
       drop += dt;
-      ball.position.y = 12.2 - Math.min(1, drop / 5) * 10.8;
+      ball.position.y = BALL_TOP - Math.min(1, drop / 5) * 10.8;
       const left = 5 - Math.floor(drop);
       if (left !== count && left >= 0) {
         count = left;
@@ -423,7 +439,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       if (drop > 5) fireworks.maybe(dt, () => sound.play("boom"));
       if (drop > 13) {
         drop = -1;
-        ball.position.y = 12.2;
+        ball.position.y = BALL_TOP;
       }
     }
     fireworks.update(dt);
@@ -508,7 +524,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     if (manual) return;
     step(Math.min(gap, 0.05));
     const building = world.update(playing ? pos.x : START.x, playing ? pos.z : START.z);
-    renderer.render(scene, camera);
+    draw();
     if (gap > 0.4 || building || !playing) {
       Object.assign(watch, { settle: 0, frames: 0, time: 0 });
       return;
@@ -535,14 +551,16 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     ratio = Math.max(least(), best() * quality);
     renderer.setPixelRatio(ratio);
     renderer.setSize(w, h, false);
+    post?.setSize(Math.floor(w * ratio), Math.floor(h * ratio));
     camera.aspect = w / h;
     const tall = camera.aspect < 0.8;
     camera.fov = tall ? 66 : 55;
     // Leave room for the title: beside it on wide screens, above it on phones.
     const aim = tall ? on34th(-30, 0) : on34th(-30, -11);
     const from = tall ? on34th(-67.5, 0) : on34th(-62.5, 1.4);
-    overlook.eye.set(from.x, 3.4, from.z);
-    overlook.at.set(aim.x, tall ? -1.6 : 5.2, aim.z);
+    const low = groundAt(from.x, from.z);
+    overlook.eye.set(from.x, low + 3.4, from.z);
+    overlook.at.set(aim.x, low + (tall ? -1.6 : 5.2), aim.z);
     camera.updateProjectionMatrix();
     uniforms.uScale.value = (h * ratio) / (2 * Math.tan((camera.fov * Math.PI) / 360));
   };
@@ -598,7 +616,6 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     { signal },
   );
   const ray = new THREE.Raycaster();
-  const floor = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   const release = (e: PointerEvent) => {
     if (e.pointerId !== drag.id) return;
     drag.id = -1;
@@ -610,7 +627,12 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     // A tap walks there.
     const box = canvas.getBoundingClientRect();
     ray.setFromCamera(new THREE.Vector2(((e.clientX - box.left) / box.width) * 2 - 1, 1 - ((e.clientY - box.top) / box.height) * 2), camera);
-    const hit = ray.ray.intersectPlane(floor, new THREE.Vector3());
+    // Walk down the ray to the hillside.
+    let hit: THREE.Vector3 | null = null;
+    for (let d = 1; d < 90 && !hit; d += 0.4) {
+      const q = ray.ray.at(d, new THREE.Vector3());
+      if (q.y < groundAt(q.x, q.z) + 0.1) hit = q;
+    }
     const p = hit ?? ray.ray.at(20, new THREE.Vector3());
     const dx = p.x - pos.x;
     const dz = p.z - pos.z;
@@ -629,8 +651,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
 
   const teleport = (x: number, z: number, h: number) => {
     const spot = openSpot(solids, x, z);
-    pos.set(spot.x, 0, spot.z);
-    pos.y = heightAt(pos.x, pos.z);
+    pos.set(spot.x, heightAt(spot.x, spot.z), spot.z);
     world.update(pos.x, pos.z, true);
     heading = yaw = h;
     pitch = 0.2;
@@ -674,9 +695,9 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     /** For tests: stop the clock, then advance it by hand. */
     debug: {
       hold: () => (manual = true),
-      advance(seconds: number, draw = true) {
+      advance(seconds: number, show = true) {
         for (let s = 0; s < seconds; s += 1 / 30) step(1 / 30);
-        if (draw) renderer.render(scene, camera);
+        if (show) draw();
       },
       teleport,
       solids,
@@ -689,8 +710,67 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
         while (world.update(pos.x, pos.z));
       },
       ratio: () => ratio,
-      draw: () => renderer.render(scene, camera),
-      info: () => ({ ...renderer.info.render, geometries: renderer.info.memory.geometries }),
+      plan: planOf,
+      ground: groundAt,
+      /** A picture from anywhere, for checking a building against the survey. */
+      photo(eye: [number, number, number], at: [number, number, number], fov = 50) {
+        world.update(eye[0], eye[2], true);
+        shadeAround(at[0], at[2], true);
+        hon.group.visible = false;
+        camera.fov = fov;
+        camera.updateProjectionMatrix();
+        camera.position.set(...eye);
+        camera.lookAt(...at);
+        heavens.position.copy(camera.position);
+        draw();
+      },
+      /** Heights of whatever is on top, seen from straight above, in metres. */
+      heights(x0: number, z0: number, size: number, px: number) {
+        const target = new THREE.WebGLRenderTarget(px, px, { type: THREE.FloatType });
+        const above = new THREE.OrthographicCamera(-size / 2, size / 2, size / 2, -size / 2, 1, 400);
+        above.position.set(x0 + size / 2, 200, z0 + size / 2);
+        above.up.set(0, 0, -1);
+        above.lookAt(x0 + size / 2, 0, z0 + size / 2);
+        const hidden: THREE.Object3D[] = [];
+        for (const o of world.group.children) o.visible = true;
+        scene.traverse((o) => {
+          if (o.visible && (o instanceof THREE.Points || o instanceof THREE.LineSegments || o === heavens)) hidden.push(o);
+        });
+        for (const o of hidden) o.visible = false;
+        scene.overrideMaterial = new THREE.ShaderMaterial({
+          vertexShader:
+            "varying float h; void main() { vec4 w = vec4(position, 1.0);\n#ifdef USE_INSTANCING\nw = instanceMatrix * w;\n#endif\nw = modelMatrix * w; h = w.y; gl_Position = projectionMatrix * viewMatrix * w; }",
+          fragmentShader: "varying float h; void main() { gl_FragColor = vec4(h, 0.0, 0.0, 1.0); }",
+        });
+        renderer.setRenderTarget(target);
+        renderer.clear();
+        renderer.render(scene, above);
+        const out = new Float32Array(px * px * 4);
+        renderer.readRenderTargetPixels(target, 0, 0, px, px, out);
+        renderer.setRenderTarget(null);
+        scene.overrideMaterial = null;
+        for (const o of hidden) o.visible = true;
+        target.dispose();
+        return Array.from({ length: px * px }, (_, i) => out[(px - 1 - Math.floor(i / px)) * px * 4 + (i % px) * 4]);
+      },
+      draw,
+      /** Triangles on show, by what they belong to. */
+      census: () => {
+        const sum: Record<string, number> = {};
+        const visit = (o: THREE.Object3D, path: string) => {
+          if (!o.visible) return;
+          if (o instanceof THREE.Mesh) {
+            const g = o.geometry as THREE.BufferGeometry;
+            const n = ((g.index?.count ?? g.attributes.position.count) / 3) * (o instanceof THREE.InstancedMesh ? o.count : 1);
+            const k = `${path}/${o instanceof THREE.InstancedMesh ? "copies" : "mesh"}${o.name}:${Object.entries(mats).find(([, m]) => m === o.material)?.[0] ?? "other"}`;
+            sum[k] = (sum[k] ?? 0) + n;
+          }
+          for (const c of o.children) visit(c, o === scene ? c.type : path);
+        };
+        visit(scene, "scene");
+        return Object.entries(sum).sort((a, b) => b[1] - a[1]).slice(0, 14).map(([k, v]) => `${k} ${Math.round(v / 1000)}k`);
+      },
+      info: () => ({ ...renderer.info.render, ...drawn, geometries: renderer.info.memory.geometries }),
       view: (y: number, p: number) => {
         yaw = y;
         pitch = p;
@@ -710,6 +790,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
           }
         }
       });
+      post?.dispose();
       renderer.dispose();
     },
   };

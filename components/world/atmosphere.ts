@@ -26,7 +26,7 @@ export function sky() {
         float fbm(vec2 v) { return noise(v) * .5 + noise(v * 2.1 + 4.0) * .27 + noise(v * 4.3 + 9.0) * .15 + noise(v * 9.1) * .08; }
         void main() {
           vec3 q = normalize(p);
-          vec3 low = vec3(.46, .2, .36), mid = vec3(.2, .13, .37), high = vec3(.05, .055, .2);
+          vec3 low = vec3(.47, .25, .33), mid = vec3(.19, .16, .33), high = vec3(.05, .065, .17);
           vec3 c = mix(low, mid, smoothstep(.0, .22, q.y));
           c = mix(c, high, smoothstep(.14, .75, q.y));
           vec3 moon = normalize(vec3(-.62, .4, -.5));
@@ -45,9 +45,11 @@ export function sky() {
           float a = atan(q.x, q.z) * 40.0;
           float ridge = .012 + .03 * noise(vec2(a * .22, 1.0)) + .014 * step(.5, hash(vec2(floor(a), 2.0))) * hash(vec2(floor(a), 5.0));
           float dark = 1.0 - smoothstep(ridge - .0012, ridge + .0012, q.y);
-          c = mix(c, uFogColor, dark);
-          c = mix(c, uFogColor, 1.0 - smoothstep(-.02, .09, q.y));
-          gl_FragColor = vec4(c, 1.0);
+          vec3 haze = pow(uFogColor, vec3(.4545));
+          c = mix(c, haze, dark);
+          c = mix(c, haze, 1.0 - smoothstep(-.02, .09, q.y));
+          // Painted by eye, so back to linear light for the lens.
+          gl_FragColor = vec4(pow(max(c, 0.0), vec3(2.2)) * .8 + disc * step(0.0, dot(q, moon)) * .6, 1.0);
         }`,
     }),
   );

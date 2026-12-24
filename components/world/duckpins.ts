@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { at, ball, Batch, cone, cyl, ID, torus } from "./build";
 import type { Kit } from "./houses";
+import { groundAt } from "./map";
 import { DUCKPINS } from "./layout";
 import type { Materials } from "./materials";
 
@@ -9,6 +10,9 @@ const BALL_R = 0.2;
 /** Everything below is in the lane's own frame: the foul line is z = 0 and the ball rolls towards -z. */
 const HEAD_PIN = -7.6;
 const HALF_LANE = 1.2;
+/** The lot slopes, so the lane is a deck standing on its high corner. */
+const LANE_Y = Math.max(...[1, -4, -10].flatMap((d) => [-1.7, 1.7].map((s) => groundAt(DUCKPINS.x + Math.sin(DUCKPINS.heading) * -d + Math.cos(DUCKPINS.heading) * s, DUCKPINS.z + Math.cos(DUCKPINS.heading) * -d - Math.sin(DUCKPINS.heading) * s)))) + 0.05;
+export { LANE_Y };
 
 type Pin = { mesh: THREE.Group; x: number; z: number; vx: number; vz: number; down: number; ax: number; az: number };
 
@@ -31,7 +35,7 @@ export class Duckpins {
     private report: (text: string, finished: boolean) => void,
     private sound: (name: "pins" | "roll") => void,
   ) {
-    this.group.position.set(DUCKPINS.x, 0, DUCKPINS.z);
+    this.group.position.set(DUCKPINS.x, LANE_Y, DUCKPINS.z);
     this.group.rotation.y = DUCKPINS.heading - Math.PI;
     const b = new Batch();
     b.shape(
@@ -191,15 +195,15 @@ export class Duckpins {
 
 /** The lane itself, out in the cold beside Roland Avenue. */
 export function duckpinLane(kit: Kit) {
-  const m = at(ID, DUCKPINS.x, 0, DUCKPINS.z, 1, DUCKPINS.heading - Math.PI);
+  const m = at(ID, DUCKPINS.x, LANE_Y, DUCKPINS.z, 1, DUCKPINS.heading - Math.PI);
   const { plain, glow, brick, signs, snow } = kit.batches;
   const back = -10.4;
-  brick.box(m, [-1.9, 0, back - 0.35], [1.9, 3.9, back], "#8a3d34", 2.4);
+  brick.box(m, [-1.9, -1.5, back - 0.35], [1.9, 3.9, back], "#8a3d34", 2.4);
   snow.box(m, [-1.95, 3.9, back - 0.4], [1.95, 4, back + 0.05], "#eef3ff", 3);
   const uv = kit.painter.sign("Duckpins", { bg: "#26408f", fg: "#ffe2a8", w: 620, h: 210 });
   signs.quad(m, [-1.65, 2.55, back + 0.05], [1.65, 2.55, back + 0.05], [1.65, 3.68, back + 0.05], [-1.65, 3.68, back + 0.05], "#ffffff", uv);
   kit.bulbs.line(m, [[-1.72, 2.48, back + 0.1], [1.72, 2.48, back + 0.1], [1.72, 3.75, back + 0.1], [-1.72, 3.75, back + 0.1], [-1.72, 2.48, back + 0.1]], ["#ffd98a", "#ff5fa2"], { gap: 0.16, size: 0.22 });
-  plain.box(m, [-1.75, 0, back], [1.75, 0.055, 1.2], "#4a3a48");
+  plain.box(m, [-1.75, -1.2, back], [1.75, 0.055, 1.2], "#4a3a48");
   // Maple boards.
   for (let i = 0; i < 14; i++) plain.box(m, [-1.2 + i * 0.1715, 0.055, back + 0.1], [-1.2 + (i + 1) * 0.1715 - 0.006, 0.1, 1.2], ["#dca863", "#d39c55", "#e2b272"][(i * 7) % 3]);
   for (let i = -2; i <= 2; i++) plain.shape(cone(3), at(m, i * 0.36, 0.102, -3.1 - (2 - Math.abs(i)) * 0.3, [0.05, 0.16, 0.002], 0, 0, -Math.PI / 2), "#7a3030");

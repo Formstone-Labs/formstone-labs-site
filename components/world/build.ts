@@ -83,6 +83,18 @@ export class Batch {
     this.idx.push(i, i + 1, i + 2, i, i + 2, i + 3);
   }
 
+  /** An upright wall between two points, in world space. Each end has its own bottom and top. */
+  wall([ax, az]: number[], [bx, bz]: number[], y: [a0: number, b0: number, b1: number, a1: number], color: Color, tile: number, u = 0) {
+    const l = Math.hypot(bx - ax, bz - az) || 1;
+    const [nx, nz] = [-(bz - az) / l, (bx - ax) / l];
+    const k = bytes(color);
+    const i = this.vertex(ax, y[0], az, nx, 0, nz, u, y[0] / tile, k);
+    this.vertex(bx, y[1], bz, nx, 0, nz, u + l / tile, y[1] / tile, k);
+    this.vertex(bx, y[2], bz, nx, 0, nz, u + l / tile, y[2] / tile, k);
+    this.vertex(ax, y[3], az, nx, 0, nz, u, y[3] / tile, k);
+    this.idx.push(i, i + 1, i + 2, i, i + 2, i + 3);
+  }
+
   /** Axis-aligned box in the frame `m`; `tile` is metres per texture repeat. The back is left off when it sits against a wall. */
   box(m: THREE.Matrix4, [x0, y0, z0]: V3, [x1, y1, z1]: V3, color: Color, tile = 1, back = true) {
     const [w, h, d] = [(x1 - x0) / tile, (y1 - y0) / tile, (z1 - z0) / tile];
@@ -113,14 +125,18 @@ export class Batch {
     else for (let i = 0; i < p.count; i++) this.idx.push(base + i);
   }
 
-  /** Flat ground or roof from a triangle list given counter-clockwise in x,z. */
-  floor(points: number[], index: number[], y: number, color: Color, tile: number, scale = 0.1) {
+  /** Ground or roof from a triangle list given counter-clockwise in x,z. `y` is one height, one per point, or a function. */
+  floor(points: number[], index: number[], y: number | number[] | ((x: number, z: number) => number), color: Color, tile: number, scale = 0.1) {
     const base = this.count;
     const k = bytes(color);
+    const height = (i: number, x: number, z: number) => (typeof y === "number" ? y : typeof y === "function" ? y(x, z) : y[i]);
     for (let i = 0; i < points.length; i += 2) {
       const x = points[i] * scale;
       const z = points[i + 1] * scale;
-      this.vertex(x, y, z, 0, 1, 0, x / tile, -z / tile, k);
+      let [nx, nz] = [0, 0];
+      if (typeof y === "function") [nx, nz] = [(y(x - 0.6, z) - y(x + 0.6, z)) / 1.2, (y(x, z - 0.6) - y(x, z + 0.6)) / 1.2];
+      const l = Math.hypot(nx, nz, 1);
+      this.vertex(x, height(i / 2, x, z), z, nx / l, 1 / l, nz / l, x / tile, -z / tile, k);
     }
     for (let i = 0; i < index.length; i += 3) this.idx.push(base + index[i], base + index[i + 2], base + index[i + 1]);
   }
@@ -149,6 +165,60 @@ export const cyl = (top = 1, seg = 12, open = false) => shared(`c${top}${seg}${o
 export const cone = (seg = 12) => shared(`k${seg}`, () => new THREE.ConeGeometry(1, 1, seg));
 export const torus = (tubeRadius: number, seg = 24, arc = Math.PI * 2) =>
   shared(`t${tubeRadius}${seg}${arc}`, () => new THREE.TorusGeometry(1, tubeRadius, 10, seg, arc));
+
+/**
+ * Splits triangles until they follow a surface closely. Whether an edge is cut
+ * depends only on that edge, so neighbours always agree and no gaps open.
+ */
+export function drape(t: { p: number[]; i: number[] }, height: (x: number, z: number) => number, error = 0.035, least = 1.2) {
+  const p = t.p.map((v) => v / 10);
+  let idx = t.i;
+  const cut = new Map<number, number>();
+  const middle = (a: number, b: number) => {
+    const k = a < b ? a * 2097152 + b : b * 2097152 + a;
+    let m = cut.get(k);
+    if (m !== undefined) return m;
+    const [ax, az, bx, bz] = [p[a * 2], p[a * 2 + 1], p[b * 2], p[b * 2 + 1]];
+    const l = Math.hypot(bx - ax, bz - az);
+    let off = 0;
+    if (l > least) {
+      const [ya, yb] = [height(ax, az), height(bx, bz)];
+      const n = Math.min(24, Math.max(2, Math.ceil(l / 1.5)));
+      for (let i = 1; i < n; i++) off = Math.max(off, Math.abs(ya + ((yb - ya) * i) / n - height(ax + ((bx - ax) * i) / n, az + ((bz - az) * i) / n)));
+    }
+    m = -1;
+    if (off > error || l > 40) {
+      m = p.length / 2;
+      p.push((ax + bx) / 2, (az + bz) / 2);
+    }
+    cut.set(k, m);
+    return m;
+  };
+  for (let pass = 0; pass < 9; pass++) {
+    const next: number[] = [];
+    let split = false;
+    for (let i = 0; i < idx.length; i += 3) {
+      const [a, b, c] = [idx[i], idx[i + 1], idx[i + 2]];
+      const [ab, bc, ca] = [middle(a, b), middle(b, c), middle(c, a)];
+      const n = +(ab >= 0) + +(bc >= 0) + +(ca >= 0);
+      if (!n) next.push(a, b, c);
+      else {
+        split = true;
+        if (n === 3) next.push(a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca);
+        else if (n === 1) {
+          if (ab >= 0) next.push(a, ab, c, ab, b, c);
+          else if (bc >= 0) next.push(a, b, bc, a, bc, c);
+          else next.push(a, b, ca, ca, b, c);
+        } else if (ab < 0) next.push(a, b, bc, a, bc, ca, ca, bc, c);
+        else if (bc < 0) next.push(ab, b, c, ab, c, ca, a, ab, ca);
+        else next.push(ab, b, bc, a, ab, bc, a, bc, c);
+      }
+    }
+    idx = next;
+    if (!split) break;
+  }
+  return { p, i: idx };
+}
 
 /** Local frame for a wall: x runs along it, y is up, z points out of it. */
 export function frame(x: number, y: number, z: number, nx: number, nz: number) {

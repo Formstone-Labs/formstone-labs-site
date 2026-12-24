@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { AREA, XMAS, paintLight } from "./lightmap";
-import { ALONG, HALF_BLOCK } from "./map";
+import { ALONG, HALF_BLOCK, HILL } from "./map";
 import { makeTextures } from "./textures";
 
 export const HOLIDAY = ["#ff2438", "#1fe06a", "#2f8dff", "#ffb81c", "#ff4a9c", "#ff7a1a"];
@@ -16,23 +16,46 @@ export const uniforms = {
   uTown: { value: null as THREE.Texture | null },
   uShade: { value: null as THREE.Texture | null },
   uXmas: { value: null as THREE.Texture | null },
+  /** The lie of the land, so light and reflections know how high up something is. */
+  uHill: { value: null as THREE.Texture | null },
+  uHillAt: { value: new THREE.Vector4(HILL.x - HILL.step / 2, HILL.z - HILL.step / 2, 1 / (HILL.w * HILL.step), 1 / (HILL.h * HILL.step)) },
   uArea: { value: new THREE.Vector3(AREA.x, AREA.z, 1 / AREA.size) },
   uAlong: { value: new THREE.Vector4(ALONG.x, ALONG.z, 1 / XMAS.along, 1 / XMAS.across) },
-  /** Three mixes fog in after the conversion to sRGB, so these shaders do too. */
-  uFogColor: { value: new THREE.Color(SKY.fog).convertLinearToSRGB() },
+  uFogColor: { value: new THREE.Color(SKY.fog) },
   uFog: { value: new THREE.Vector2(60, 250) },
+  /** The nearest lamps: where they are and how far they reach, and what they give off. */
+  /** Strength of the bulbs' own reflections. */
+  uMirror: { value: 0.3 },
+  uLamp: { value: [] as THREE.Vector4[] },
+  uGlow: { value: [] as THREE.Vector3[] },
 };
+/** How many lamps light a pixel properly. The rest are painted. */
+export let LAMPS = 6;
 
-/** Light at a point: lamps and windows, then the 700 block once somebody throws the switch. */
+const GROUND = /* glsl */ `
+uniform sampler2D uHill;
+uniform vec4 uHillAt;
+float groundAt(vec2 p) { return texture2D(uHill, (p - uHillAt.xy) * uHillAt.zw).r; }
+`;
+function hill() {
+  const half = new Uint16Array(HILL.y.length);
+  HILL.y.forEach((y, i) => (half[i] = THREE.DataUtils.toHalfFloat(y)));
+  const t = new THREE.DataTexture(half, HILL.w, HILL.h, THREE.RedFormat, THREE.HalfFloatType);
+  t.minFilter = t.magFilter = THREE.LinearFilter;
+  t.needsUpdate = true;
+  return t;
+}
+
+/** Light at a point, `up` metres off the ground: lamps and windows, then the 700 block once somebody throws the switch. */
 export const LIGHT = /* glsl */ `
 uniform sampler2D uTown, uShade, uXmas;
 uniform vec3 uArea;
 uniform vec4 uAlong;
 uniform float uWave;
 uniform float uTime;
-vec3 lightAt(vec3 p, vec3 n) {
+vec3 lightAt(vec3 p, vec3 n, float up) {
   vec2 q = p.xz + n.xz * 1.3;
-  float tall = exp(-max(0.0, p.y - 5.0) * .3) * mix(1.0, .55 + .45 * smoothstep(0.0, 4.5, p.y), abs(n.y) < .5 ? 1.0 : 0.0);
+  float tall = exp(-max(0.0, up - 5.0) * .3) * mix(1.0, .55 + .45 * smoothstep(0.0, 4.5, up), abs(n.y) < .5 ? 1.0 : 0.0);
   vec3 sum = texture2D(uTown, (q - uArea.xy) * uArea.z).rgb;
   sum = sum * sum * 1.5 * tall + sum * .32 * tall;
   float along = dot(q, uAlong.xy);
@@ -41,27 +64,73 @@ vec3 lightAt(vec3 p, vec3 n) {
   vec2 uv = vec2(along * uAlong.z, across * uAlong.w) + .5;
   if (reach > 0.0 && uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) {
     vec3 x = texture2D(uXmas, uv).rgb;
-    sum += (x * x * 1.25 + x * .28) * reach * exp(-max(0.0, p.y - 9.0) * .16);
+    sum += (x * x * 1.25 + x * .28) * reach * exp(-max(0.0, up - 9.0) * .16);
   }
   return sum;
 }
 float shadeAt(vec3 p) { return texture2D(uShade, (p.xz - uArea.xy) * uArea.z).r; }
 `;
 
-type Finish = { map?: THREE.Texture; normalMap?: THREE.Texture; relief?: number; ground?: boolean; road?: boolean; rim?: number; color?: string };
+const LAMPLIGHT = /* glsl */ `
+uniform vec4 uLamp[LAMPS];
+uniform vec3 uGlow[LAMPS];
+float grit(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float cloud(vec2 p) {
+  vec2 i = floor(p), f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(grit(i), grit(i + vec2(1, 0)), f.x), mix(grit(i + vec2(0, 1)), grit(i + vec2(1, 1)), f.x), f.y);
+}
+/** Lamps near enough to have a direction. */
+void lampsAt(vec3 p, vec3 n, vec3 flatN, vec3 eye, float sharp, out vec3 soft, out vec3 hot) {
+  soft = hot = vec3(0.0);
+  for (int i = 0; i < LAMPS; i++) {
+    vec3 l = uLamp[i].xyz - p;
+    float d2 = dot(l, l), r = uLamp[i].w;
+    if (d2 > r * r) continue;
+    float edge = 1.0 - d2 / (r * r);
+    l *= inversesqrt(d2);
+    vec3 give = uGlow[i] * edge * edge / (d2 + 5.0) * smoothstep(-.12, .1, dot(flatN, l));
+    soft += give * max(0.0, dot(n, l) * .85 + .15);
+    hot += give * pow(max(0.0, dot(n, normalize(l + eye))), sharp) * (sharp * .06 + .4);
+  }
+}
+`;
+
+type Finish = {
+  map?: THREE.Texture;
+  normalMap?: THREE.Texture;
+  relief?: number;
+  ground?: boolean;
+  road?: boolean;
+  rim?: number;
+  color?: string;
+  /** How sharp and how strong highlights are. */
+  shine?: [sharp: number, strong: number];
+  /** Soot, damp and patches, for walls. */
+  worn?: boolean;
+  /** Varnish: mirrors the sky and the street. */
+  gloss?: boolean;
+  sparkle?: boolean;
+  /** Furrowed, with snow lying along the tops of the branches. */
+  bark?: boolean;
+};
 
 /** Lambert, plus the painted light, contact shading and a rim for people. */
-export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color }: Finish = {}) {
+export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color, shine = [14, 0.1], worn, gloss, sparkle, bark }: Finish = {}) {
   const m = new THREE.MeshLambertMaterial({ vertexColors: true, ...(map && { map }), ...(normalMap && { normalMap }), ...(color && { color }) });
   if (normalMap) m.normalScale.setScalar(relief);
-  m.defines = {};
+  m.defines = { LAMPS, SHARP: shine[0].toFixed(1), STRONG: shine[1].toFixed(3) };
+  if (worn) m.defines.WORN = "";
+  if (gloss) m.defines.GLOSS = "";
+  if (sparkle) m.defines.SPARKLE = "";
+  if (bark) m.defines.BARK = "";
   if (ground) m.defines.GROUND = "";
   if (road) m.defines.ROAD = "";
   if (rim) m.defines.RIM = rim.toFixed(2);
   m.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
     shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", "#include <common>\nvarying vec3 vAt;\nvarying vec3 vOut;")
+      .replace("#include <common>", `#include <common>\nvarying vec3 vAt;\nvarying vec3 vOut;\nvarying float vUp;${GROUND}`)
       .replace(
         "#include <color_vertex>",
         `vColor = color;
@@ -80,39 +149,107 @@ export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color }
           wOut = mat3(instanceMatrix) * wOut;
         #endif
         vAt = (modelMatrix * wAt).xyz;
+        vUp = vAt.y - groundAt(vAt.xz);
         vOut = normalize(mat3(modelMatrix) * wOut);`,
       );
     shader.fragmentShader = shader.fragmentShader
-      .replace("#include <common>", `#include <common>\nvarying vec3 vAt;\nvarying vec3 vOut;\n${LIGHT}`)
+      .replace("#include <common>", `#include <common>\nvarying vec3 vAt;\nvarying vec3 vOut;\nvarying float vUp;\n${LIGHT}${LAMPLIGHT}`)
+      .replace(
+        "#include <color_fragment>",
+        /* glsl */ `#include <color_fragment>
+        #ifdef WORN
+        {
+          // No wall is one colour. Broad patches, streaks where rain runs, soot up top and damp at the foot.
+          float across = dot(vAt.xz, vec2(-vOut.z, vOut.x));
+          float broad = cloud(vec2(across, vAt.y) * .55) * .6 + cloud(vec2(across, vAt.y) * 1.9) * .4;
+          float runs = cloud(vec2(across * 3.1, vAt.y * .22 + 7.0));
+          diffuseColor.rgb *= .74 + .5 * broad;
+          diffuseColor.rgb *= 1.0 - .3 * smoothstep(.5, .85, runs) * smoothstep(.4, 3.0, vUp);
+          diffuseColor.rgb *= mix(vec3(.6, .6, .64), vec3(1.0), smoothstep(0.0, 1.1 + broad * .8, vUp));
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.8, .84, .92), smoothstep(.28, .0, vUp - broad * .22) * .55);
+        }
+        #endif
+        #ifdef BARK
+        {
+          float round = atan(vOut.x, vOut.z);
+          float near = 1.0 - smoothstep(6.0, 22.0, distance(cameraPosition, vAt));
+          float furrow = cloud(vec2(round * 5.0 + cloud(vAt.xy * 3.0) * 1.4, vUp * 2.3)) * .65 + cloud(vec2(round * 13.0, vUp * 8.0)) * .35;
+          diffuseColor.rgb *= mix(.85, .3 + 1.15 * smoothstep(.25, .75, furrow), near);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.8, .84, .94), smoothstep(.45, .75, vOut.y + furrow * .25) * .85);
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(.8, .84, .94), smoothstep(.3, .05, vUp - furrow * .2) * .7);
+        }
+        #endif
+        #if defined(GROUND) && !defined(SPARKLE)
+        {
+          float broad = cloud(vAt.xz * .16) * .55 + cloud(vAt.xz * .9) * .45;
+          diffuseColor.rgb *= .72 + .52 * broad;
+          #ifdef ROAD
+            // Old patches and tar.
+            float tar = abs(cloud(vAt.xz * .5 + 3.0) - .5 + .06 * cloud(vAt.xz * 5.0));
+            diffuseColor.rgb *= 1.0 - .34 * smoothstep(.007, .001, tar) * smoothstep(.45, .6, cloud(vAt.xz * .11 + 9.0));
+            // Tyres polish two lanes and leave the slush between them.
+            diffuseColor.rgb *= .84 + .3 * cloud(vAt.xz * 7.0);
+          #endif
+        }
+        #endif`,
+      )
       .replace(
         "#include <aomap_fragment>",
         /* glsl */ `#include <aomap_fragment>
         vec3 flatN = normalize(vOut);
+        #ifdef ROAD
+          float puddle;
+        #endif
         vec3 bumpN = inverseTransformDirection(normal, viewMatrix);
         // The light comes from up and out, so relief catches it.
         vec3 from = normalize(flatN * .55 + vec3(.25, .9, .2));
         float relief = clamp(1.0 + (dot(bumpN, from) - dot(flatN, from)) * 1.7, .25, 1.9);
-        vec3 lamp = lightAt(vAt, flatN) * relief;
+        vec3 toEye = normalize(cameraPosition - vAt);
+        // Painted light for the glow of the whole street, lamps for the shape of things.
+        vec3 lamp = lightAt(vAt, flatN, vUp) * relief * .5;
+        vec3 soft, hot;
+        lampsAt(vAt, bumpN, flatN, toEye, SHARP, soft, hot);
+        lamp += soft;
         #ifdef GROUND
           float ao = shadeAt(vAt);
         #else
-          float ao = mix(.5, 1.0, smoothstep(-.1, 1.5, vAt.y));
+          float ao = mix(.5, 1.0, smoothstep(-.1, 1.5, vUp));
         #endif
         reflectedLight.directDiffuse *= ao;
         reflectedLight.indirectDiffuse *= ao;
         reflectedLight.indirectDiffuse += diffuseColor.rgb * lamp * mix(ao, 1.0, .35);
-        vec3 toEye = normalize(cameraPosition - vAt);
+        reflectedLight.indirectDiffuse += hot * STRONG;
+        #ifdef GLOSS
+        {
+          vec3 r = reflect(-toEye, flatN);
+          float f = .06 + .7 * pow(1.0 - clamp(dot(toEye, flatN), 0.0, 1.0), 4.0);
+          vec3 above = mix(vec3(.16, .09, .16), vec3(.02, .025, .08), smoothstep(-.05, .6, r.y));
+          reflectedLight.indirectDiffuse += f * (above + lightAt(vAt + r * 5.0, r, 2.0) * .5 * smoothstep(.8, .1, r.y));
+        }
+        #endif
+        #ifdef SPARKLE
+          float glint = grit(floor(vAt.xz * 90.0) + floor(toEye.xz * 14.0));
+          reflectedLight.indirectDiffuse += (lamp + vec3(.05, .06, .1)) * step(.9965, glint) * 5.0 * smoothstep(16.0, 3.0, distance(cameraPosition, vAt));
+        #endif
         #ifdef ROAD
           // Wet: darker, with the sky sliding across it at a low angle.
           float grazing = pow(1.0 - clamp(toEye.y, 0.0, 1.0), 4.0);
-          float puddle = smoothstep(.35, .75, texture2D(normalMap, vAt.xz * .021).x + .22 * sin(vAt.x * .11) * sin(vAt.z * .17));
-          reflectedLight.indirectDiffuse += vec3(.16, .1, .2) * grazing * (.35 + .65 * puddle) * ao + lamp * grazing * .22;
+          puddle = smoothstep(.35, .75, texture2D(normalMap, vAt.xz * .021).x + .22 * sin(vAt.x * .11) * sin(vAt.z * .17));
+          reflectedLight.indirectDiffuse += vec3(.07, .05, .1) * grazing * (.35 + .65 * puddle) * ao + lamp * grazing * .12 + hot * puddle * .5;
         #endif
         #ifdef RIM
           // A little light of their own, so a face is never lost in the dark.
           reflectedLight.indirectDiffuse += diffuseColor.rgb * vec3(.3, .25, .26) * (1.0 - .5 * smoothstep(.1, .7, dot(lamp, vec3(.33))));
           float edge = pow(1.0 - clamp(dot(toEye, bumpN), 0.0, 1.0), 3.0);
           reflectedLight.indirectDiffuse += edge * (lamp * .75 + vec3(.1, .11, .24)) * RIM;
+        #endif`,
+      )
+      .replace(
+        "#include <dithering_fragment>",
+        `#include <dithering_fragment>
+        #ifdef ROAD
+          // How wet it is goes in the alpha channel, for the reflections in post.ts.
+          gl_FragColor.a = 1.0 - (.42 + .58 * puddle) * smoothstep(70.0, 30.0, distance(cameraPosition, vAt));
         #endif`,
       );
   };
@@ -121,24 +258,29 @@ export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color }
 }
 
 export function makeMaterials(phone: boolean, aniso: number) {
+  LAMPS = phone ? 6 : 14;
   const light = paintLight();
   uniforms.uTown.value = light.town;
   uniforms.uShade.value = light.shade;
   uniforms.uXmas.value = light.xmas;
-  const t = makeTextures(phone ? 768 : 1024, aniso);
+  uniforms.uHill.value = hill();
+  const t = makeTextures(phone ? 1024 : 2048, phone ? 768 : 1024, aniso);
   return {
-    brick: lit(t.brick),
-    formstone: lit(t.formstone),
-    siding: lit(t.siding),
-    asphalt: lit({ ...t.asphalt, ground: true, road: true, relief: 0.8 }),
-    walk: lit({ ...t.walk, ground: true }),
-    snow: lit({ ...t.snow, ground: true, relief: 0.9 }),
-    plain: lit(),
-    hair: lit({ ...t.hair, rim: 1 }),
+    brick: lit({ ...t.brick, worn: true, relief: 1.25 }),
+    formstone: lit({ ...t.formstone, worn: true, relief: 1.15, shine: [20, 0.14] }),
+    siding: lit({ ...t.siding, worn: true, shine: [30, 0.2] }),
+    stucco: lit({ ...t.stucco, worn: true }),
+    asphalt: lit({ ...t.asphalt, ground: true, road: true, relief: 0.8, shine: [60, 0.35] }),
+    walk: lit({ ...t.walk, ground: true, shine: [24, 0.22] }),
+    snow: lit({ ...t.snow, ground: true, sparkle: true, relief: 0.9, shine: [10, 0.12] }),
+    plain: lit({ shine: [34, 0.22] }),
+    bark: lit({ bark: true, shine: [10, 0.05] }),
+    car: lit({ shine: [140, 0.8], gloss: true }),
+    hair: lit({ ...t.hair, rim: 1, shine: [26, 0.4] }),
     leopard: lit({ map: t.leopard, rim: 0.9 }),
-    person: lit({ rim: 0.9 }),
+    person: lit({ rim: 0.9, shine: [18, 0.14] }),
     /** Bulbs, lit signs and anything that makes its own light. */
-    glow: new THREE.MeshBasicMaterial({ vertexColors: true }),
+    glow: new THREE.MeshBasicMaterial({ vertexColors: true, color: new THREE.Color(3.2, 3.2, 3.2) }),
   };
 }
 export type Materials = ReturnType<typeof makeMaterials>;
@@ -161,6 +303,8 @@ export function windowMaterial() {
       // Flat, or the rooms are drawn with a slightly different seed at every pixel.
       flat varying vec4 vPane;
       varying vec3 vTrim, vRay, vAt, vOut;
+      varying float vUp;
+      ${GROUND}
       ${FOG_VERT}
       void main() {
         vUv = uv;
@@ -170,6 +314,7 @@ export function windowMaterial() {
         vec3 d = w.xyz - cameraPosition;
         vRay = vec3(dot(d, vec3(normal.z, 0.0, -normal.x)), d.y, dot(d, normal));
         vAt = w.xyz;
+        vUp = w.y - groundAt(w.xz);
         vOut = normal;
         vec4 mv = viewMatrix * w;
         vFog = -mv.z;
@@ -179,6 +324,7 @@ export function windowMaterial() {
       varying vec2 vUv;
       flat varying vec4 vPane;
       varying vec3 vTrim, vRay, vAt, vOut;
+      varying float vUp;
       ${FOG_FRAG}
       ${LIGHT}
       float hash(float n) { return fract(sin(n * 127.1) * 43758.5453); }
@@ -190,12 +336,17 @@ export function windowMaterial() {
         float aa = max(length(fwidth(vUv)) * .6, .001);
         vec2 size = vPane.xy;
         float seed = vPane.z;
-        float kind = vPane.w; // 0 dark, 1 lit, 2 shop, 3 door light
-        vec2 p = vUv;
-        vec3 street = lightAt(vAt, vOut);
-        vec3 day = vec3(.075, .08, .16) + street;
-        // --- The room, found by following the ray to its walls.
+        float kind = vPane.w; // 0 dark, 1 lit, 2 shop (2.1 food, 2.2 clothes, 2.3 books), 3 door light
         vec3 d = normalize(vRay);
+        // The sash sits back in the wall, so the edge of the opening shows from the side.
+        float back = kind > 1.5 ? .05 : .11;
+        vec2 slide = d.xy / max(-d.z, .12) * back;
+        bool open = all(greaterThan(vUv, vec2(0.0))) && all(lessThan(vUv, size));
+        vec2 p = open ? vUv + slide : vUv;
+        bool jamb = open && (any(lessThan(p, vec2(0.0))) || any(greaterThan(p, size)));
+        vec3 street = lightAt(vAt, vOut, vUp);
+        vec3 day = vec3(.045, .05, .1) + street * .8;
+        // --- The room, found by following the ray to its walls.
         vec3 col;
         float deep = kind > 1.5 && kind < 2.5 ? 4.2 : 3.0;
         vec2 lo = vec2(-.7 - hash(seed) * .6, kind > 1.5 ? -.6 : -.8), hi = size + vec2(.7 + hash(seed + 1.0) * .6, .55);
@@ -214,12 +365,15 @@ export function windowMaterial() {
           if (t == tz) {
             vec2 c = vec2(size.x * (.3 + .4 * hash(seed + 4.0)), size.y * .62);
             if (kind > 1.5 && kind < 2.5) {
-              // Shelves of stock.
-              vec2 g = vec2(h.x * 3.2, h.y * 1.7);
+              // Shelves of stock: bottles, folded clothes, spines, or a bit of everything.
+              float sort = floor((kind - 2.0) * 10.0 + .5);
+              vec2 g = sort == 1.0 ? vec2(h.x * 8.0, h.y * 2.0) : sort == 3.0 ? vec2(h.x * 17.0, h.y * 2.6) : vec2(h.x * 3.2, h.y * 1.7);
               float id = hash(floor(g.x) * 3.1 + floor(g.y) * 17.0 + seed);
               vec2 f = fract(g);
               float item = step(.12, f.x) * step(f.x, .88) * step(.07, f.y) * step(f.y, .3 + id * .55);
               vec3 stock = .5 + .5 * cos(6.283 * (id * 3.0 + vec3(0.0, .33, .67)));
+              if (sort == 1.0) { stock = mix(vec3(.5, .3, .12), stock, .35); item *= step(1.1, h.y) * step(abs(f.x - .5), mix(.34, .12, smoothstep(.45, .6, f.y))); }
+              if (sort == 2.0) item *= step(1.0, h.y);
               col = mix(col, stock * vec3(1.0, .8, .65), item * .85 * step(0.0, h.y));
               col = mix(col, vec3(.3, .16, .08), step(f.y, .07));
             } else {
@@ -248,6 +402,36 @@ export function windowMaterial() {
             col += inTree * dotted * step(.45, id) * hue * 2.2 * (.6 + .4 * sin(uTime * 2.0 + id * 40.0));
             col += vec3(1.6, 1.2, .4) * (1.0 - smoothstep(.03, .09, length(q - vec2(0.0, 1.75))));
           } else if (kind > 1.5 && kind < 2.5) {
+            float sort = floor((kind - 2.0) * 10.0 + .5);
+            if (sort == 1.0) {
+              // Small tables, a candle on each, and lamps hung low over them.
+              float n = floor(q.x / 1.25);
+              vec2 f = vec2(fract(q.x / 1.25) * 1.25 - .62, q.y + .55);
+              float top = rect(f, vec2(0.0, .74), vec2(.36, .022), soft) + rect(f, vec2(0.0, .36), vec2(.022, .36), soft);
+              col = mix(col, vec3(.2, .1, .05), min(1.0, top));
+              for (float s = -1.0; s < 2.0; s += 2.0) {
+                float chair = rect(f, vec2(s * .5, .66), vec2(.02, .3), soft) + rect(f, vec2(s * .42, .44), vec2(.1, .02), soft) + rect(f, vec2(s * .34, .2), vec2(.014, .22), soft);
+                col = mix(col, vec3(.1, .06, .05), min(1.0, chair));
+              }
+              float flame = .85 + .15 * sin(uTime * 9.0 + n * 5.0);
+              col += vec3(1.5, .8, .3) * flame * exp(-60.0 * dot(f - vec2(0.0, .86), f - vec2(0.0, .86)));
+              vec2 k = f - vec2(0.0, 2.05);
+              float shade = rect(k, vec2(0.0), vec2(.05 + max(0.0, .11 - k.y) * .8, .1), soft);
+              col = mix(col, mix(vec3(.1, .2, .17), vec3(.4, .08, .08), hash(seed)), shade);
+              col += vec3(1.9, 1.3, .7) * exp(-90.0 * dot(k + vec2(0.0, .12), k + vec2(0.0, .12)));
+            } else if (sort == 2.0) {
+              // Dress forms.
+              float n = floor(q.x / .85);
+              float id = hash(n + seed * 3.0);
+              vec2 f = vec2(fract(q.x / .85) * .85 - .425, q.y + .05);
+              float y = f.y / 1.55;
+              float w = y > .9 ? .035 : mix(mix(.2 + .08 * id, .1, smoothstep(0.0, .56, y)), .165, smoothstep(.56, .8, y)) * smoothstep(.93, .84, y);
+              float form = (1.0 - smoothstep(w - soft, w + soft, abs(f.x))) * step(.12, y) * step(y, .97);
+              vec3 cloth = .5 + .45 * cos(6.283 * (id * 2.3 + vec3(0.0, .33, .67)));
+              cloth = mix(vec3(dot(cloth, vec3(.33))), cloth, .6) * (.65 + .45 * smoothstep(w, -w * .4, f.x)) * (.9 + .1 * sin(f.x * 90.0) * step(y, .5));
+              col = mix(col, y > .84 ? vec3(.75, .62, .5) : cloth, form);
+              col = mix(col, vec3(.08), rect(f, vec2(0.0, .08), vec2(.012, .12), soft));
+            } else if (sort != 3.0 || hash(floor(q.x / .8) + seed) > .6) {
             float n = floor(q.x / .8);
             float id = hash(n + seed * 3.0);
             vec2 f = vec2(fract(q.x / .8) - .5, q.y);
@@ -259,7 +443,8 @@ export function windowMaterial() {
             float body = (1.0 - smoothstep(girth - soft, girth + soft, abs(f.x * .8))) * step(0.0, f.y) * step(f.y, tall);
             float shine = .72 + .5 * smoothstep(girth, 0.0, abs(f.x * .8 + girth * .35));
             vec3 hue = .5 + .42 * cos(6.283 * (id * 2.0 + vec3(0.0, .33, .67)));
-            col = mix(col, mix(vec3(dot(hue, vec3(.33))), hue, .62) * vec3(1.05, .95, .85) * shine, body * .96);
+            col = mix(col, mix(vec3(dot(hue, vec3(.33))), hue, .38) * vec3(.8, .72, .64) * shine, body * .96);
+            }
           }
         }
         if (kind < 1.5) {
@@ -273,13 +458,32 @@ export function windowMaterial() {
           col = mix(col, vec3(1.0, .8, .52) * .95, smoothstep(pull - aa, pull + aa, p.y));
         }
         if (kind > 2.5) col = vec3(1.25, .82, .4) * (.75 + .25 * p.y / size.y);
+        float arch = 0.0;
+        if (kind > 2.5 && size.x > .5 && size.y > 1.15) {
+          // Leaded glass, in a pointed arch.
+          float rise = min(size.x * .9, size.y * .4);
+          float k = clamp((p.y - size.y + rise) / rise, 0.0, 1.0);
+          arch = smoothstep(-aa, aa, abs(p.x - size.x * .5) - size.x * .5 * sqrt(1.0 - k * k * .98));
+          vec2 g = vec2((p.x - size.x * .5) / .17, p.y / .23);
+          g = vec2(g.x + g.y, g.y - g.x) * .5;
+          vec2 f = abs(fract(g) - .5);
+          float id = hash(floor(g.x) * 3.7 + floor(g.y) * 11.3 + floor(seed));
+          vec3 hue = id < .3 ? vec3(.75, .08, .06) : id < .55 ? vec3(.07, .16, .7) : id < .72 ? vec3(.08, .42, .16) : id < .9 ? vec3(1.0, .56, .1) : vec3(.95, .85, .65);
+          vec2 q = p - vec2(size.x * .5, size.y * .6);
+          float rose = length(q) / (size.x * .3);
+          if (rose < 1.0) hue = mix(vec3(1.0, .62, .16), vec3(.12, .2, .8), step(.5, fract(atan(q.x, q.y) * .955 + floor(rose * 2.0) * .5)));
+          float lead = smoothstep(.47 - aa * 2.0, .47, max(f.x, f.y)) + (1.0 - smoothstep(.03, .03 + aa * 4.0, abs(rose - 1.0) * .3));
+          col = hue * (1.0 - min(1.0, lead) * .92) * (1.05 + .35 * sin(p.y * 1.3 + seed));
+          if (abs(mod(p.x + size.x * .25, size.x * .5) - size.x * .25) < .03 && size.x > 1.3) col *= .15;
+        }
         // Lamplight, not daylight.
-        col *= kind > 1.5 && kind < 2.5 ? vec3(1.0, .74, .44) : vec3(.98, .6, .27);
-        if (kind < .5) col *= .035;
+        col *= kind > 1.5 && kind < 2.5 ? vec3(1.0, .74, .44) : arch > 0.0 || (kind > 2.5 && size.x > .5 && size.y > 1.15) ? vec3(1.0, .82, .6) : vec3(.98, .6, .27);
+        col = col * col * 1.35 + col * .35;
+        if (kind < .5) col *= .02;
         // --- Glass.
         float facing = clamp(-d.z, 0.0, 1.0);
         float fres = .05 + .6 * pow(1.0 - facing, 4.0);
-        vec3 mirrored = mix(vec3(.24, .13, .24), vec3(.05, .06, .17), clamp(d.y * 2.0 + .35, 0.0, 1.0)) + street * .3;
+        vec3 mirrored = mix(vec3(.13, .08, .13), vec3(.02, .025, .08), clamp(d.y * 2.0 + .35, 0.0, 1.0)) + street * .3;
         float sheen = smoothstep(.02, .0, abs(fract((p.x * .8 + p.y) * .33 + hash(seed)) - .5) - .07) * .05;
         col = mix(col, mirrored, fres) + sheen * (day + .15);
         // --- Woodwork.
@@ -295,9 +499,12 @@ export function windowMaterial() {
           wood = max(wood, 1.0 - smoothstep(.028 - aa, .028 + aa, abs(mod(p.x + bay * .5, bay) - bay * .5)));
           wood = max(wood, 1.0 - smoothstep(.028 - aa, .028 + aa, abs(p.y - size.y + .5)));
         }
-        float casing = 1.0 - rect(p, size * .5, size * .5, aa);
+        float casing = 1.0 - rect(vUv, size * .5, size * .5, aa);
         float groove = 1.0 - .35 * (1.0 - smoothstep(0.0, .02 + aa, abs(e.x < e.y ? e.x : e.y)));
-        col = mix(col, vTrim * day * 1.15 * groove, max(wood, casing));
+        col = mix(col, vTrim * day * 1.15 * groove, max(max(wood, casing), arch));
+        // The return of the wall round the sash, dark at the top where no light gets in.
+        if (jamb) col = vTrim * day * (p.y > size.y ? .28 : p.y < 0.0 ? 1.0 : .62);
+        else if (open) col *= 1.0 - .45 * smoothstep(.16, 0.0, size.y - p.y) - .2 * smoothstep(.1, 0.0, min(p.x, size.x - p.x));
         // A line of snow on the sill and the middle rail.
         float drift = .035 + .02 * sin(p.x * 9.0 + seed) + .05 * smoothstep(size.x * .3, 0.0, e.x);
         float snow = smoothstep(aa, -aa, abs(p.y - drift * .5) - drift * .5) * step(0.0, p.x) * step(p.x, size.x);
@@ -322,7 +529,7 @@ export class Windows {
   get count() {
     return this.idx.length;
   }
-  add(m: THREE.Matrix4, x: number, y: number, z: number, w: number, h: number, kind: 0 | 1 | 2 | 3, seed: number, trim: string) {
+  add(m: THREE.Matrix4, x: number, y: number, z: number, w: number, h: number, kind: number, seed: number, trim: string) {
     const e = m.elements;
     const b = this.pos.length / 3;
     const pad = 0.1;
@@ -359,7 +566,7 @@ export class SignPainter {
   private painted = new Map<string, [number, number, number, number]>();
   private t?: THREE.CanvasTexture;
   static W = 4096;
-  static H = 2560;
+  static H = 3328;
 
   constructor(
     readonly fonts: { script: string; sans: string; deco: string; block: string },
@@ -528,8 +735,8 @@ export function bulbMaterial() {
         float aa = 2.0 / vPx;
         float core = 1.0 - smoothstep(.27 - aa, .27 + aa, d);
         float hot = 1.0 - smoothstep(0.0, .2, d);
-        float halo = pow(1.0 - d, 3.0) * .42;
-        gl_FragColor = vec4(vColor * (halo + core * .95) + vec3(1.0, .92, .8) * hot * .5, 1.0) * vOn;
+        float halo = pow(1.0 - d, 3.0) * .1;
+        gl_FragColor = vec4(vColor * (halo + core * 3.4) + vec3(1.0, .9, .75) * hot * 2.4, 1.0) * vOn;
         #include <colorspace_fragment>
       }`,
   });
@@ -554,13 +761,17 @@ export function reflectionMaterial() {
       varying vec3 vColor;
       varying float vOn;
       varying vec2 vHit;
+      ${GROUND}
       void main() {
         vec4 w = modelMatrix * vec4(position, 1.0);
-        float up = w.y;
-        w.y = -w.y;
+        // Upside down below the street it hangs over.
+        float street = groundAt(w.xz);
+        float up = w.y - street;
+        w.y = street - up;
         vec4 mv = viewMatrix * w;
         gl_Position = projectionMatrix * mv;
-        float t = cameraPosition.y / max(cameraPosition.y + up, .01);
+        float high = max(cameraPosition.y - groundAt(cameraPosition.xz), .1);
+        float t = high / max(high + up, .01);
         vHit = mix(cameraPosition.xz, w.xz, t);
         vOn = smoothstep(0.0, 1.5, uWave - data.y) * smoothstep(130.0, 40.0, -mv.z) / (1.0 + up * .3) * min(1.0, data.x * data.x * 7.0);
         vColor = color;
@@ -573,13 +784,14 @@ export function reflectionMaterial() {
       varying vec3 vColor;
       varying float vOn;
       varying vec2 vHit;
+      uniform float uMirror;
       void main() {
         vec2 q = (gl_PointCoord - .5) * 2.0;
         q.x += sin(q.y * 5.0 + vHit.x * 3.0) * .012;
         float d = length(q * vec2(4.2, 1.0));
         if (d > 1.0) discard;
         float wet = .22 + .78 * smoothstep(-.3, .6, sin(vHit.x * .9 + sin(vHit.y * 1.3)) * sin(vHit.y * 1.1));
-        gl_FragColor = vec4(vColor * pow(1.0 - d, 2.0) * vOn * wet * .4, 1.0);
+        gl_FragColor = vec4(vColor * pow(1.0 - d, 2.0) * vOn * wet * uMirror, 1.0);
         #include <colorspace_fragment>
       }`,
   });

@@ -62,11 +62,11 @@ function grain(c: Ctx, s: number, n: number, r: () => number, alpha: number, siz
   }
 }
 
-export function makeTextures(size: number, aniso: number) {
+export function makeTextures(fine: number, size: number, aniso: number) {
   const r = seeded(36);
   // 2.4 m square: thirty courses in running bond. Greyscale, tinted per house.
-  const brick = pair(size, 2.2, aniso, (c, h, s) => {
-    c.fillStyle = grey(150);
+  const brick = pair(fine, 2.2, aniso, (c, h, s) => {
+    c.fillStyle = "#a49a90";
     c.fillRect(0, 0, s, s);
     h.fillStyle = grey(70);
     h.fillRect(0, 0, s, s);
@@ -76,11 +76,19 @@ export function makeTextures(size: number, aniso: number) {
     for (let y = 0; y < rows; y++)
       for (let x = 0; x <= cols; x++) {
         const px = (x - (y % 2) / 2) * bw + gap;
-        const tone = 196 + r() * 54 - (r() < 0.07 ? 55 : 0);
-        c.fillStyle = `rgb(${tone},${tone - r() * 12},${tone - r() * 16})`;
+        // Some were nearer the fire than others.
+        const burnt = r() < 0.1;
+        const tone = 190 + r() * 58 - (burnt ? 62 + r() * 24 : 0);
+        c.fillStyle = `rgb(${tone},${tone - r() * 26 + (burnt ? 14 : 0)},${tone - r() * 30 + (burnt ? 24 : 0)})`;
         c.beginPath();
-        c.roundRect(px, y * bh + gap, bw - gap * 2, bh - gap * 2, gap);
+        c.roundRect(px + (r() - 0.5) * gap, y * bh + gap * (0.8 + r() * 0.5), bw - gap * 2, bh - gap * 2.1, gap * (0.6 + r()));
         c.fill();
+        for (let k = 0; k < 9; k++) {
+          c.fillStyle = r() < 0.6 ? `rgba(40,20,14,${0.05 + r() * 0.13})` : `rgba(255,240,225,${0.04 + r() * 0.1})`;
+          c.beginPath();
+          c.ellipse(px + r() * bw * 0.9, y * bh + gap + r() * bh * 0.85, bw * (0.02 + r() * 0.13), bh * (0.04 + r() * 0.13), r() * 3, 0, 7);
+          c.fill();
+        }
         h.fillStyle = grey(170 + r() * 45);
         h.beginPath();
         h.roundRect(px, y * bh + gap, bw - gap * 2, bh - gap * 2, gap);
@@ -260,5 +268,13 @@ export function makeTextures(size: number, aniso: number) {
       h.fillRect(0, y, s, 1 + r());
     }
   });
-  return { brick, formstone, siding, asphalt, walk, snow, hair, leopard: finish(leopard, true, aniso) };
+  const stucco = pair(size, 1.1, aniso, (c, h, s) => {
+    c.fillStyle = grey(232);
+    c.fillRect(0, 0, s, s);
+    h.fillStyle = grey(128);
+    h.fillRect(0, 0, s, s);
+    grain(h, s, s * 30, r, 0.35, s / 340);
+    grain(c, s, s * 8, r, 0.08, s / 300);
+  });
+  return { brick, formstone, siding, stucco, asphalt, walk, snow, hair, leopard: finish(leopard, true, aniso) };
 }
