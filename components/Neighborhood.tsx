@@ -1,13 +1,15 @@
 "use client";
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { projects, studio, vacancy } from "@/lib/content";
 import type { Game, Prompt } from "./world/game";
-import { FLAMINGOS } from "./world/layout";
+import { FLAMINGOS } from "./world/flamingos";
 import { Directory } from "./Directory";
-import { HampdenMap } from "./HampdenMap";
 import { Sheet } from "./Sheet";
 import { TouchStick } from "./TouchStick";
+
+// The street data is big, so it arrives with the street instead of the page.
+const HampdenMap = lazy(() => import("./HampdenMap").then((m) => ({ default: m.HampdenMap })));
 
 type Stage = "loading" | "ready" | "arriving" | "walking" | "unsupported";
 type Open = { kind: "house"; id: string } | { kind: "map" } | { kind: "projects" } | null;
@@ -34,18 +36,16 @@ export function Neighborhood() {
     let gone = false;
     (async () => {
       const css = getComputedStyle(document.documentElement);
-      const script = css.getPropertyValue("--font-script").trim();
-      const sans = css.getPropertyValue("--font-sans").trim();
+      const font = (name: string) => css.getPropertyValue(`--font-${name}`).trim();
+      const fonts = { script: font("script"), sans: font("sans"), deco: font("deco"), block: font("block") };
       // The signs are painted with these, so they have to be here first.
       const [{ createGame }] = await Promise.all([
         import("./world/game"),
-        document.fonts.load(`400 40px ${script}`).catch(() => null),
-        document.fonts.load(`700 40px ${sans}`).catch(() => null),
+        ...Object.entries(fonts).map(([k, f]) => document.fonts.load(`${k === "sans" ? 700 : 400} 40px ${f}`).catch(() => null)),
       ]);
       if (gone || !canvas.current) return;
       const g = createGame(canvas.current, {
-        script,
-        sans,
+        fonts,
         reducedMotion: matchMedia("(prefers-reduced-motion: reduce)").matches,
         onPrompt: setPrompt,
         onBowl: setBowling,
@@ -150,6 +150,9 @@ export function Neighborhood() {
                   Skip to the projects
                 </Link>
               </div>
+              <p className="credit">
+                Real streets and shops from <a href="https://www.openstreetmap.org/copyright">© OpenStreetMap contributors</a>.
+              </p>
             </>
           )}
         </section>
@@ -241,7 +244,7 @@ export function Neighborhood() {
         <Directory onWalk={go} />
       </Sheet>
       <Sheet open={open?.kind === "map"} onClose={close} title="Hampden" wide>
-        <HampdenMap you={you} onGo={go} />
+        <Suspense>{open?.kind === "map" && <HampdenMap you={you} onGo={go} />}</Suspense>
       </Sheet>
       <noscript>
         <p className="noscript">

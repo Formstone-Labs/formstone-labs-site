@@ -1,40 +1,56 @@
-import { AVENUE_Z, CROSS, STOPS, STREETS, TOWER } from "./world/layout";
+import { map } from "./world/map";
+import { STOPS } from "./world/layout";
 
 type Props = { you: { x: number; z: number; heading: number }; onGo: (id: string) => void };
+
+const [X0, Z0, X1, Z1] = map.bounds;
+const ring = (p: number[]) => `M${p.join(" ")}Z`;
+const inside = (p: number[]) => p[0] > X0 && p[0] < X1 && p[1] > Z0 && p[1] < Z1;
+const roads = map.streets.map((s) => ({ ...s, d: `M${s.p.join(" ")}` }));
+const houses = map.buildings.filter((b) => inside(b.p) && !b.s).map((b) => ring(b.p)).join("");
+const shops = map.buildings.filter((b) => b.s).map((b) => ring(b.p)).join("");
+const lit = [...map.lots.north, ...map.lots.south].map((i) => ring(map.buildings[i].p)).join("");
+
+/** Real positions, in decimetres, with the text turned to follow each street. */
+const LABELS: [text: string, x: number, z: number, turn: number][] = [
+  ["The Avenue (W 36th St)", -2200, -2745, -2],
+  ["W 34th St", -1750, 85, -3],
+  ["Falls Rd", -5290, -1330, 77],
+  ["Roland Ave", -3470, -1300, 87],
+  ["Chestnut Ave", -648, -1120, 87],
+  ["Keswick Rd", 535, -1500, 87],
+  ["W 33rd St", -1750, 1560, 0],
+  ["W 37th St", -2100, -4610, -3],
+];
 
 /** The whole neighborhood, with everything you can visit. */
 export function HampdenMap({ you, onGo }: Props) {
   return (
     <>
-      <svg className="map" viewBox="-256 -166 336 196" role="img" aria-label="Map of Hampden from Falls Road to Keswick Road">
-        <rect x="-256" y="-166" width="336" height="196" fill="#24513f" />
-        <rect x="-234" y="-145" width="292" height="170" fill="#c9bda6" />
-        {STREETS.map((s) => (
-          <g key={s.name}>
-            <line x1="-238" x2="62" y1={s.z} y2={s.z} stroke="#fff6e4" strokeWidth={s.z === AVENUE_Z ? 14 : 12} />
-            <text x="-194" y={s.z + 3.2} textAnchor="middle">
-              {s.name}
-            </text>
-          </g>
+      <svg className="map" viewBox={`${X0} ${Z0} ${X1 - X0} ${Z1 - Z0}`} role="img" aria-label="Map of Hampden from Falls Road to Beech Avenue">
+        <rect x={X0} y={Z0} width={X1 - X0} height={Z1 - Z0} fill="#e6d9c0" />
+        {roads.map((s, i) => (
+          <path key={i} d={s.d} fill="none" stroke="#fffaf0" strokeWidth={s.w + 34} strokeLinejoin="round" />
         ))}
-        {CROSS.map((c) => (
-          <g key={c.name}>
-            <line x1={c.x} x2={c.x} y1="-146" y2="26" stroke="#fff6e4" strokeWidth="12" />
-            <text transform={`translate(${c.x + 3.2} -22) rotate(-90)`} textAnchor="middle">
-              {c.name}
-            </text>
-          </g>
+        <path d={houses} fill="#c39a86" />
+        <path d={shops} fill="#1b8a82" />
+        <path d={lit} fill="#c2313f" />
+        {LABELS.map(([text, x, z, turn]) => (
+          <text key={text} transform={`translate(${x} ${z}) rotate(${turn})`} textAnchor="middle" dy="42">
+            {text}
+          </text>
         ))}
-        <line x1="-56" x2="56" y1="0" y2="0" stroke="#ffc93c" strokeWidth="12" />
-        <line x1="-56" x2="56" y1="0" y2="0" stroke="#c2313f" strokeWidth="2.4" strokeDasharray="0 6" strokeLinecap="round" />
-        <circle cx={TOWER.x} cy={TOWER.z} r="5" fill="#a8443a" />
         {STOPS.map((s) => (
-          <circle key={s.id} cx={s.x} cy={s.z} r="4" fill={s.kind === "project" ? "#d8528c" : "#1b6b66"} stroke="#fff" strokeWidth="1.2" />
+          <circle key={s.id} cx={s.x * 10} cy={s.z * 10} r={s.kind === "project" ? 52 : 80} fill={s.kind === "project" ? "#ffc93c" : "#1b6b66"} stroke="#fff" strokeWidth="18" />
         ))}
-        <g transform={`translate(${you.x} ${you.z}) rotate(${180 - (you.heading * 180) / Math.PI})`}>
-          <path d="M0 -8 L5.5 6 L0 3 L-5.5 6 Z" fill="#26408f" stroke="#fff" strokeWidth="1.4" />
+        <g transform={`translate(${you.x * 10} ${you.z * 10}) rotate(${180 - (you.heading * 180) / Math.PI})`}>
+          <path d="M0 -190 L130 140 L0 66 L-130 140 Z" fill="#26408f" stroke="#fff" strokeWidth="30" strokeLinejoin="round" />
         </g>
       </svg>
+      <p className="credit">
+        Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>, via{" "}
+        <a href="https://docs.overturemaps.org/attribution/">Overture Maps</a>. Hair, lights and flamingos added.
+      </p>
       <div className="stops">
         {(["project", "place"] as const).map((kind) => (
           <section key={kind}>

@@ -1,15 +1,19 @@
 import * as THREE from "three";
 import { projects, studio, vacancy } from "@/lib/content";
 import { NEIGHBORS } from "@/lib/neighbors";
-import { Batch, at, seeded } from "./build";
-import { BALL_DROP, BOUNDS, DUCKPINS, FLAMINGOS, STOPS, doorstep, type Box, type Circle } from "./layout";
-import { Bulbs, HOLIDAY, SignPainter, bulbMaterial, makeMaterials, uniforms, type Surface } from "./materials";
-import { paintedScreens, type Kit } from "./rowhouse";
-import { thirtyFourthStreet } from "./thirtyFourth";
-import { city } from "./city";
-import { Figure, flamingoGeometry } from "./figures";
-import { Duckpins } from "./duckpins";
+import { flamingoSleigh, Fireworks, sky, snowfall } from "./atmosphere";
 import { Sound } from "./audio";
+import { Batch, ID, pick, seeded } from "./build";
+import { Duckpins } from "./duckpins";
+import { Figure, flamingoGeometry } from "./figures";
+import { lendFlamingo } from "./houses";
+import { FLAMINGOS } from "./flamingos";
+import { BALL_DROP, DUCKPINS, STOPS, doorstep } from "./layout";
+import { EAST, map, on34th, openSpot, Solids, to34th, frontOf } from "./map";
+import { Bulbs, HOLIDAY, makeMaterials, SignPainter, SKY, uniforms, type Materials } from "./materials";
+import { along, groundHeight } from "./street";
+import { BLOCK } from "./thirtyFourth";
+import { World } from "./world";
 
 export type Prompt = { label: string } | null;
 export type GameEvents = {
@@ -20,13 +24,12 @@ export type GameEvents = {
   onArrive(): void;
   onBowl(bowling: boolean): void;
 };
-export type GameOptions = GameEvents & { script: string; sans: string; reducedMotion: boolean };
+export type GameOptions = GameEvents & { fonts: SignPainter["fonts"]; reducedMotion: boolean };
 export type Game = ReturnType<typeof createGame>;
 
 type Spot = { x: number; z: number; r: number; label: () => string; act: () => void };
 
-const I = new THREE.Matrix4();
-const START = { x: -57, z: 1.2, heading: Math.PI / 2 };
+const START = { ...on34th(-45.5, 0.9), heading: EAST };
 const WALK = 4.6;
 const RUN = 8.2;
 const RADIUS = 0.42;
@@ -34,95 +37,94 @@ const START_RINGS = 4;
 
 export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   const phone = matchMedia("(pointer: coarse)").matches;
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: !phone || devicePixelRatio < 2, powerPreference: "high-performance" });
-  let ratio = Math.min(devicePixelRatio, phone ? 1.75 : 2);
-  renderer.setPixelRatio(ratio);
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.12;
+  renderer.toneMappingExposure = 1.18;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFShadowMap;
+  renderer.shadowMap.autoUpdate = false;
 
   const scene = new THREE.Scene();
-  scene.fog = new THREE.Fog("#231f4c", 45, 200);
+  scene.fog = new THREE.Fog(SKY.fog, uniforms.uFog.value.x, uniforms.uFog.value.y);
   const camera = new THREE.PerspectiveCamera(58, 1, 0.2, 420);
-  scene.add(new THREE.HemisphereLight("#8493ee", "#46395f", 0.95));
-  const moon = new THREE.DirectionalLight("#aebcff", 0.75);
-  moon.position.set(-60, 90, 50);
-  scene.add(moon);
+  scene.add(new THREE.HemisphereLight("#8f9cf0", "#4c3c62", 1));
+  // The moon's shadows are drawn once and kept until you have walked out of them.
+  const moon = new THREE.DirectionalLight("#b4c2ff", 1.15);
+  const MOON = new THREE.Vector3(-62, 88, -34);
+  const SHADE = 58;
+  moon.castShadow = true;
+  moon.shadow.mapSize.setScalar(2048);
+  moon.shadow.bias = -0.0004;
+  moon.shadow.normalBias = 0.05;
+  Object.assign(moon.shadow.camera, { left: -SHADE, right: SHADE, top: SHADE, bottom: -SHADE, near: 10, far: 240 });
+  scene.add(moon, moon.target);
+  const shaded = { x: 1e6, z: 1e6 };
+  const shadeAround = (x: number, z: number, force = false) => {
+    if (!force && Math.hypot(x - shaded.x, z - shaded.z) < 14) return;
+    if (!force || Math.hypot(x - shaded.x, z - shaded.z) > 14) Object.assign(shaded, { x, z });
+    moon.target.position.set(shaded.x, 0, shaded.z);
+    moon.position.copy(moon.target.position).add(MOON);
+    renderer.shadowMap.needsUpdate = true;
+  };
 
   uniforms.uWave.value = -10;
   uniforms.uTime.value = 0;
   uniforms.uTwinkle.value = opts.reducedMotion ? 0 : 1;
 
   // ---- The neighborhood ----
-  const mats = makeMaterials();
-  const painter = new SignPainter(opts.script, opts.sans);
-  const bulbs = new Bulbs();
-  const batches = Object.fromEntries(Object.keys(mats).map((k) => [k, new Batch()])) as Record<Surface, Batch>;
-  const kit: Kit = { batches, signs: new Batch(), painter, bulbs, screenUv: paintedScreens(painter) };
-  const block = thirtyFourthStreet(kit);
-  const town = city(kit);
-  const boxes: Box[] = town.boxes;
-  const circles: Circle[] = [...block.circles, ...town.circles, { x: BALL_DROP.x, z: BALL_DROP.z, r: 0.7 }];
-
-  // The New Year's pole.
-  batches.plain.shape(new THREE.CylinderGeometry(0.09, 0.13, 13, 8), at(I, BALL_DROP.x, 6.5, BALL_DROP.z), "#d9deea");
-  batches.plain.box(at(I, BALL_DROP.x, 0, BALL_DROP.z), [-0.6, 0, -0.6], [0.6, 0.5, 0.6], "#7a3030");
-
-  for (const key of Object.keys(batches) as Surface[]) scene.add(new THREE.Mesh(batches[key].geometry(), mats[key]));
-  scene.add(new THREE.Mesh(kit.signs.geometry(), painter.material()));
-  const bulbPoints = bulbs.points();
-  bulbPoints.frustumCulled = false;
-  scene.add(bulbPoints);
-  scene.add(sky());
-
+  const aniso = Math.min(phone ? 8 : 16, renderer.capabilities.getMaxAnisotropy());
+  const mats = makeMaterials(phone, aniso);
+  const painter = new SignPainter(opts.fonts, aniso);
   const flamingoGeo = flamingoGeometry();
+  lendFlamingo(flamingoGeo);
+  const solids = new Solids();
+  /** Buildings only, for keeping the camera out of them. */
+  const walls = new Solids();
+  const heightAt = groundHeight();
+  const world = new World(mats, painter, solids, heightAt, phone ? 34 : 60);
+  world.onChange = () => shadeAround(shaded.x, shaded.z, true);
+  scene.add(world.group);
+  const heavens = sky();
+  scene.add(heavens);
+
   const flamingos = FLAMINGOS.map(([x, z], i) => {
-    const mesh = new THREE.Mesh(flamingoGeo, mats.plain);
-    mesh.position.set(x, 0, z);
+    const spot = openSpot(solids, x, z);
+    const mesh = new THREE.Mesh(flamingoGeo, mats.person);
+    mesh.position.set(spot.x, heightAt(spot.x, spot.z), spot.z);
     mesh.rotation.y = i * 1.7;
     scene.add(mesh);
-    return { mesh, x, z, found: 0 };
+    return { mesh, ...spot, found: 0 };
   });
   // Each hiding place glows a little, so a curious eye can pick it out.
   const hints = new Bulbs();
-  for (const f of flamingos) hints.add(I, f.x, 0.8, f.z, "#ff5fa2", 1.6, -100);
+  for (const f of flamingos) hints.add(ID, f.x, 0.8, f.z, "#ff5fa2", 1.6, -100);
   const hintPoints = hints.points();
   hintPoints.frustumCulled = false;
   scene.add(hintPoints);
   let found = 0;
 
+  const flight = new THREE.Group();
+  flight.applyMatrix4(BLOCK);
   const sleigh = flamingoSleigh(flamingoGeo, mats);
-  scene.add(sleigh);
-
-  const train = new THREE.Group();
-  {
-    const b = new Batch();
-    const g = new Batch();
-    for (let c = 0; c < 2; c++) {
-      const m = at(I, 0, 0.35, c * 27);
-      b.box(m, [-1.35, 0.4, -13], [1.35, 3.6, 13], "#e6e9f2");
-      b.box(m, [-1.38, 0.9, -13], [1.38, 1.3, 13], "#26408f");
-      for (let z = -11.5; z < 12; z += 2.3) for (const s of [-1, 1]) g.box(m, [s * 1.38 - 0.01, 1.7, z], [s * 1.38 + 0.01, 2.8, z + 1.7], "#ffe2a8");
-    }
-    train.add(new THREE.Mesh(b.geometry(), mats.plain), new THREE.Mesh(g.geometry(), mats.glow));
-    train.position.x = -257.5;
-    scene.add(train);
-  }
+  flight.add(sleigh);
+  scene.add(flight);
 
   const ball = new THREE.Group();
   {
     const b = new Batch();
-    b.shape(new THREE.IcosahedronGeometry(0.75, 1), I, "#ffe6b0");
+    const tint = new THREE.Color();
+    b.shape(new THREE.IcosahedronGeometry(0.75, 3), ID, (p) => tint.setHSL(0.11, 0.9, 0.62 + 0.25 * Math.sin(p.x * 31 + p.y * 23 + p.z * 17)));
     ball.add(new THREE.Mesh(b.geometry(), mats.glow));
     const lights = new Bulbs();
     const r = seeded(5);
-    for (let i = 0; i < 70; i++) {
-      const y = 1 - (i / 69) * 2;
+    for (let i = 0; i < 150; i++) {
+      const y = 1 - (i / 149) * 2;
       const a = i * 2.4;
-      const k = Math.sqrt(1 - y * y) * 0.85;
-      lights.add(I, Math.cos(a) * k, y * 0.85, Math.sin(a) * k, HOLIDAY[Math.floor(r() * 6)], 0.5, -100);
+      const k = Math.sqrt(1 - y * y) * 0.8;
+      lights.add(ID, Math.cos(a) * k, y * 0.8, Math.sin(a) * k, HOLIDAY[Math.floor(r() * 6)], 0.3, -100);
     }
     ball.add(lights.points());
-    ball.position.set(BALL_DROP.x, 12.6, BALL_DROP.z);
+    ball.position.set(BALL_DROP.x, 12.2, BALL_DROP.z);
     scene.add(ball);
   }
 
@@ -132,18 +134,19 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   scene.add(fireworks.points);
 
   // ---- People ----
-  const hon = new Figure(mats, { skin: "#f0c4a4", hair: "#f0b83e", coat: "#fff", pants: "#1a1420", glasses: "#ff3f8e", leopard: true, rings: START_RINGS });
+  const hon = new Figure(mats, { skin: "#f0c4a4", hair: "#f0b83e", coat: "#fff", pants: "#1a1420", glasses: "#ff3f8e", leopard: true, rings: START_RINGS, extra: "bow" });
   scene.add(hon.group);
   const crown = new THREE.Group();
   hon.headTop.add(crown);
 
   const neighbors = NEIGHBORS.map((n) => {
     const figure = new Figure(mats, { ...n.look });
-    figure.group.position.set(n.x, 0, n.z);
+    const at = openSpot(solids, n.x, n.z);
+    figure.group.position.set(at.x, heightAt(at.x, at.z), at.z);
     figure.group.rotation.y = n.heading;
     scene.add(figure.group);
-    circles.push({ x: n.x, z: n.z, r: 0.4 });
-    return { ...n, figure, said: 0 };
+    solids.circles.push({ ...at, r: 0.4 });
+    return { ...n, ...at, figure, said: 0 };
   });
   const crowd = strollers(mats);
   for (const c of crowd) scene.add(c.figure.group);
@@ -195,10 +198,12 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     sound.play("knock");
     opts.onVisit(id);
   };
+  /** Which way the ball rolls. */
+  const lane0 = { x: Math.sin(DUCKPINS.heading), z: Math.cos(DUCKPINS.heading) };
   const spots: Spot[] = [
     ...[...projects, studio, vacancy].map((p) => {
-      const d = doorstep(p.house);
-      return { x: d.x, z: d.z, r: 4.8, label: () => (p.id === vacancy.id ? "Read the sign" : `Knock at ${p.name}`), act: visit(p.id) };
+      const d = doorstep(p.house, 4.4);
+      return { x: d.x, z: d.z, r: 5.4, label: () => (p.id === vacancy.id ? "Read the sign" : `Knock at ${p.name}`), act: visit(p.id) };
     }),
     ...neighbors.map((n) => ({
       x: n.x,
@@ -210,7 +215,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
         opts.onSay(n.name, n.lines[n.said++ % n.lines.length]);
       },
     })),
-    ...town.shops.map((s) => ({ x: s.x, z: s.z, r: 2.3, label: () => "Look in the window", act: () => opts.onSay(s.name, s.line) })),
+    ...shopfronts().map((s) => ({ x: s.x, z: s.z, r: 2.1, label: () => "What’s this place?", act: () => opts.onSay(s.name, `${s.kind}. ${s.address}, for real.`) })),
     {
       x: BALL_DROP.x,
       z: BALL_DROP.z,
@@ -223,8 +228,8 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       },
     },
     {
-      x: DUCKPINS.x,
-      z: DUCKPINS.z + 2.4,
+      x: DUCKPINS.x - lane0.x * 2.2,
+      z: DUCKPINS.z - lane0.z * 2.2,
       r: 3.4,
       label: () => (!bowling ? "Bowl a few" : duckpins.state === "aiming" ? "Let it roll" : ""),
       act: () => {
@@ -238,48 +243,35 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   ];
 
   // ---- Moving about ----
-  const blocked = (x: number, z: number) => {
-    if (x < BOUNDS.minX || x > BOUNDS.maxX || z < BOUNDS.minZ || z > BOUNDS.maxZ) return true;
-    for (const b of boxes) if (x > b.x0 - RADIUS && x < b.x1 + RADIUS && z > b.z0 - RADIUS && z < b.z1 + RADIUS) return true;
-    return false;
-  };
   const move = (dx: number, dz: number) => {
-    if (!blocked(pos.x + dx, pos.z)) pos.x += dx;
-    if (!blocked(pos.x, pos.z + dz)) pos.z += dz;
-    for (const c of circles) {
-      const ox = pos.x - c.x;
-      const oz = pos.z - c.z;
-      const d = Math.hypot(ox, oz);
-      const min = c.r + RADIUS;
-      if (d < min && d > 0.001) {
-        const nx = c.x + (ox / d) * min;
-        const nz = c.z + (oz / d) * min;
-        if (!blocked(nx, nz)) {
-          pos.x = nx;
-          pos.z = nz;
-        }
-      }
+    // Short steps, so nobody runs through a wall between frames.
+    const n = Math.ceil(Math.hypot(dx, dz) / 0.2);
+    for (let i = 0; i < n; i++) {
+      pos.x += dx / n;
+      pos.z += dz / n;
+      solids.resolve(pos, RADIUS);
     }
   };
   const turnTo = (from: number, to: number, k: number) => from + Math.atan2(Math.sin(to - from), Math.cos(to - from)) * k;
 
-  const inWall = (x: number, z: number) => boxes.some((b) => x > b.x0 - 0.3 && x < b.x1 + 0.3 && z > b.z0 - 0.3 && z < b.z1 + 0.3);
   let reach = 6;
   let lane = 0;
-  const laneEye = new THREE.Vector3(DUCKPINS.x, 3.1, DUCKPINS.z + 4.4);
-  const laneAim = new THREE.Vector3(DUCKPINS.x, -1.2, DUCKPINS.z - 3.5);
+  const laneEye = new THREE.Vector3(DUCKPINS.x - lane0.x * 4.4, 2.9, DUCKPINS.z - lane0.z * 4.4);
+  const laneAim = new THREE.Vector3(DUCKPINS.x + lane0.x * 4, -0.6, DUCKPINS.z + lane0.z * 4);
   const eye = new THREE.Vector3();
   const focus = new THREE.Vector3();
   function placeCamera(dt: number, snap = false) {
     const hair = hon.hairHeight;
-    focus.set(pos.x, 1.75 + hair * 0.35, pos.z);
-    const want = (camera.aspect < 0.8 ? 7.4 : 6.2) + hair * 0.9;
+    focus.set(pos.x, 1.62 + hair * 0.35, pos.z);
+    const want = (camera.aspect < 0.8 ? 6.2 : 5) + hair * 0.9;
     let free = want;
     for (let d = 0.8; d <= want; d += 0.4)
-      if (inWall(pos.x - Math.sin(yaw) * Math.cos(pitch) * d, pos.z - Math.cos(yaw) * Math.cos(pitch) * d)) {
+      if (walls.hits(pos.x - Math.sin(yaw) * Math.cos(pitch) * d, pos.z - Math.cos(yaw) * Math.cos(pitch) * d, 0.35)) {
         free = Math.max(1.6, d - 0.6);
         break;
       }
+    // Nor with a telephone pole against the lens.
+    if (solids.occupied(pos.x - Math.sin(yaw) * free, pos.z - Math.cos(yaw) * free, 0.7) && pitch < 0.35) free = Math.max(1.6, free - 1.7);
     reach = snap || free < reach ? free : reach + (free - reach) * Math.min(1, dt * 3);
     eye.set(focus.x - Math.sin(yaw) * Math.cos(pitch) * reach, focus.y + Math.sin(pitch) * reach + 0.5, focus.z - Math.cos(yaw) * Math.cos(pitch) * reach);
     if (eye.y < 0.4) eye.y = 0.4;
@@ -299,7 +291,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       focus.lerp(laneAim, lane);
     }
   }
-  const overlook = { eye: new THREE.Vector3(-76, 8.4, 2.5), at: new THREE.Vector3(-10, 5, 0) };
+  const overlook = { eye: new THREE.Vector3(), at: new THREE.Vector3() };
   const lookAt = overlook.at.clone();
 
   function step(dt: number) {
@@ -350,37 +342,48 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
     look.idle += dt;
 
     if (bowling) {
-      pos.x += (DUCKPINS.x + 1.9 - pos.x) * Math.min(1, dt * 5);
-      pos.z += (DUCKPINS.z + 0.6 - pos.z) * Math.min(1, dt * 5);
-      heading = turnTo(heading, Math.PI, Math.min(1, dt * 6));
-      yaw = turnTo(yaw, Math.PI, Math.min(1, dt * 5));
+      pos.x += (DUCKPINS.x - lane0.x * 1.1 - lane0.z * 1.05 - pos.x) * Math.min(1, dt * 5);
+      pos.z += (DUCKPINS.z - lane0.z * 1.1 + lane0.x * 1.05 - pos.z) * Math.min(1, dt * 5);
+      heading = turnTo(heading, DUCKPINS.heading, Math.min(1, dt * 6));
+      yaw = turnTo(yaw, DUCKPINS.heading, Math.min(1, dt * 5));
       pitch += (0.3 - pitch) * Math.min(1, dt * 4);
     }
     duckpins.update(dt);
 
+    pos.y += (heightAt(pos.x, pos.z) - pos.y) * Math.min(1, dt * 14);
     hon.group.position.copy(pos);
     hon.group.rotation.y = heading;
     hon.animate(dt, speed / WALK, playing && intro < 1);
     crown.rotation.y = t;
 
-    for (const n of neighbors) n.figure.animate(dt, 0, Math.hypot(pos.x - n.x, pos.z - n.z) < 6 && n.said === 0);
+    for (const n of neighbors) {
+      const d = Math.hypot(pos.x - n.x, pos.z - n.z);
+      n.figure.group.visible = d < 75;
+      if (d < 75) n.figure.animate(dt, 0, d < 6 && n.said === 0);
+    }
     for (const c of crowd) {
-      c.x += c.dir * c.speed * dt;
-      if (Math.abs(c.x) > 50) c.dir = -c.dir;
+      c.t += (c.dir * c.speed * dt) / c.length;
+      if (c.t < 0 || c.t > 1) c.dir = c.t < 0 ? 1 : -1;
+      const x = c.a.x + (c.b.x - c.a.x) * c.t;
+      const z = c.a.z + (c.b.z - c.a.z) * c.t;
+      const away = Math.hypot(x - pos.x, z - pos.z);
+      c.figure.group.visible = away < 80;
+      if (away > 80) continue;
       // Neighbors step around you.
-      const near = Math.max(0, 1.3 - Math.hypot(c.x - pos.x, c.z - pos.z));
-      c.side += (near * Math.sign(c.z - pos.z || 1) - c.side) * Math.min(1, dt * 4);
-      c.figure.group.position.set(c.x, 0, c.z + c.side);
-      c.figure.group.rotation.y = (c.dir * Math.PI) / 2;
-      c.figure.animate(dt, c.speed / WALK * 1.6);
+      const [ux, uz] = [(c.b.x - c.a.x) / c.length, (c.b.z - c.a.z) / c.length];
+      const off = (pos.x - x) * -uz + (pos.z - z) * ux;
+      c.side += (Math.max(0, 1.2 - away) * -Math.sign(off || 1) - c.side) * Math.min(1, dt * 4);
+      const [px, pz] = [x - uz * c.side, z + ux * c.side];
+      c.figure.group.position.set(px, heightAt(px, pz), pz);
+      c.figure.group.rotation.y = Math.atan2(ux * c.dir, uz * c.dir);
+      c.figure.animate(dt, (c.speed / WALK) * 1.6);
     }
 
     if (!opts.reducedMotion) {
-      sleigh.position.set(Math.sin(t * 0.11) * 34, 8.9 + Math.sin(t * 0.9) * 0.18, 0);
+      sleigh.position.set(Math.sin(t * 0.11) * 34, 11.6 + Math.sin(t * 0.9) * 0.18, 0);
       sleigh.rotation.y = Math.cos(t * 0.11) > 0 ? 0 : Math.PI;
       snow.position.set(Math.round(camera.position.x / 40) * 40, 0, Math.round(camera.position.z / 40) * 40);
-    }
-    train.position.z = ((t * 13) % 460) - 280;
+    } else sleigh.position.y = 11.6;
 
     // Flamingos hop out of hiding.
     let dirty = false;
@@ -388,7 +391,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       if (f.found) {
         if (f.found < 1) {
           f.found = Math.min(1, f.found + dt * 1.1);
-          f.mesh.position.y = Math.sin(f.found * Math.PI * 0.7) * 3;
+          f.mesh.position.y = heightAt(f.x, f.z) + Math.sin(f.found * Math.PI * 0.7) * 3;
           f.mesh.rotation.y += dt * 14;
           f.mesh.scale.setScalar(Math.max(0.001, 1 - f.found ** 3));
           if (f.found === 1) f.mesh.visible = false;
@@ -410,7 +413,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
 
     if (drop >= 0) {
       drop += dt;
-      ball.position.y = 12.6 - Math.min(1, drop / 5) * 10.8;
+      ball.position.y = 12.2 - Math.min(1, drop / 5) * 10.8;
       const left = 5 - Math.floor(drop);
       if (left !== count && left >= 0) {
         count = left;
@@ -420,14 +423,15 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       if (drop > 5) fireworks.maybe(dt, () => sound.play("boom"));
       if (drop > 13) {
         drop = -1;
-        ball.position.y = 12.6;
+        ball.position.y = 12.2;
       }
     }
     fireworks.update(dt);
     // Look up.
     if (drop > 5 && look.idle > 1.5) pitch += (-0.16 - pitch) * Math.min(1, dt * 1.5);
     else if (pitch < 0.1 && look.idle > 1.5) pitch += (0.2 - pitch) * Math.min(1, dt * 1.5);
-    sound.distance(Math.max(0, Math.hypot(Math.max(0, Math.abs(pos.x) - 55), Math.max(0, Math.abs(pos.z) - 10))));
+    const here = to34th(pos.x, pos.z);
+    sound.distance(Math.hypot(Math.max(0, Math.abs(here.along) - 55), Math.max(0, Math.abs(here.across) - 10)));
 
     // What can I do here?
     let best: Spot | null = null;
@@ -464,6 +468,8 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       lookAt.copy(focus);
     }
     camera.lookAt(lookAt);
+    heavens.position.copy(camera.position);
+    shadeAround(playing ? pos.x : START.x + 20, playing ? pos.z : START.z);
   }
 
   function crownHair() {
@@ -473,46 +479,76 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
       const k = i / 80;
       const a = k * 36;
       const r = 0.3 - k * k * 0.15;
-      b.add(I, Math.cos(a) * r, 0.18 + k * (h - 0.2), -0.05 + Math.sin(a) * r, HOLIDAY[i % 6], 0.13, -100);
+      b.add(ID, Math.cos(a) * r, 0.18 + k * (h - 0.2), -0.05 + Math.sin(a) * r, HOLIDAY[i % 6], 0.13, -100);
     }
-    b.add(I, 0, h + 0.15, -0.05, "#ffe9a0", 0.9, -100);
+    b.add(ID, 0, h + 0.15, -0.05, "#ffe9a0", 0.9, -100);
     const p = b.points();
     p.frustumCulled = false;
     crown.add(p);
   }
 
-  // ---- Frame loop, trading resolution for smoothness on slower devices ----
+  // ---- Frame loop ----
+  // Full resolution is the point, so it is only given up when a device has
+  // shown for a while that it can't keep up, and it comes back if that passes.
   let raf = 0;
   let last = 0;
-  let slow = 0;
   let manual = false;
+  const best = () => {
+    const css = (canvas.clientWidth || innerWidth) * (canvas.clientHeight || innerHeight);
+    return Math.min(devicePixelRatio, phone ? 3 : 2, Math.sqrt((phone ? 3.4e6 : 8.5e6) / css));
+  };
+  const least = () => Math.min(best(), phone ? 1.75 : 1);
+  let quality = 1;
+  let ratio = 0;
+  const watch = { settle: 0, frames: 0, time: 0, good: 0, patience: 5 };
   const frame = (now: number) => {
     raf = requestAnimationFrame(frame);
     const gap = (now - last) / 1000;
     last = now;
     if (manual) return;
     step(Math.min(gap, 0.05));
+    const building = world.update(playing ? pos.x : START.x, playing ? pos.z : START.z);
     renderer.render(scene, camera);
-    if (gap < 0.5) slow = slow * 0.95 + gap * 0.05;
-    if (slow > 0.03 && ratio > 0.8) {
-      ratio = Math.max(0.8, ratio * 0.82);
-      renderer.setPixelRatio(ratio);
+    if (gap > 0.4 || building || !playing) {
+      Object.assign(watch, { settle: 0, frames: 0, time: 0 });
+      return;
+    }
+    if ((watch.settle += gap) < 3) return;
+    watch.time += gap;
+    if (++watch.frames < 50) return;
+    const average = watch.time / watch.frames;
+    watch.frames = watch.time = 0;
+    if (average > 0.027 && ratio > least() + 0.01) {
+      quality *= 0.86;
+      watch.good = 0;
       resize();
-      slow = 0;
+    } else if (average < 0.0185 && quality < 1 && ++watch.good > watch.patience) {
+      quality = Math.min(1, quality / 0.86);
+      watch.good = 0;
+      watch.patience *= 3;
+      resize();
     }
   };
   const resize = () => {
     const w = canvas.clientWidth || innerWidth;
     const h = canvas.clientHeight || innerHeight;
+    ratio = Math.max(least(), best() * quality);
+    renderer.setPixelRatio(ratio);
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
-    camera.fov = camera.aspect < 0.8 ? 68 : 56;
+    const tall = camera.aspect < 0.8;
+    camera.fov = tall ? 66 : 55;
     // Leave room for the title: beside it on wide screens, above it on phones.
-    overlook.at.set(-10, camera.aspect < 0.8 ? 0.5 : 5, camera.aspect < 0.8 ? 0 : -20);
+    const aim = tall ? on34th(-30, 0) : on34th(-30, -11);
+    const from = tall ? on34th(-67.5, 0) : on34th(-62.5, 1.4);
+    overlook.eye.set(from.x, 3.4, from.z);
+    overlook.at.set(aim.x, tall ? -1.6 : 5.2, aim.z);
     camera.updateProjectionMatrix();
     uniforms.uScale.value = (h * ratio) / (2 * Math.tan((camera.fov * Math.PI) / 360));
   };
   resize();
+  world.update(START.x, START.z, true);
+  shadeAround(START.x + 20, START.z);
 
   // ---- Listening ----
   const cleanup = new AbortController();
@@ -592,7 +628,10 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   });
 
   const teleport = (x: number, z: number, h: number) => {
-    pos.set(x, 0, z);
+    const spot = openSpot(solids, x, z);
+    pos.set(spot.x, 0, spot.z);
+    pos.y = heightAt(pos.x, pos.z);
+    world.update(pos.x, pos.z, true);
     heading = yaw = h;
     pitch = 0.2;
     speed = 0;
@@ -628,9 +667,7 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
         uniforms.uWave.value = wave;
         opts.onArrive();
       }
-      // Stand back from a house, so there is something to look at.
-      const back = s.kind === "project" ? 4.5 : 0;
-      teleport(s.x, s.z - Math.cos(s.heading) * back, s.heading);
+      teleport(s.x, s.z, s.heading);
     },
     where: () => ({ x: pos.x, z: pos.z, heading }),
     flamingosLeft: () => flamingos.filter((f) => !f.found).map((f) => ({ x: f.x, z: f.z })),
@@ -642,9 +679,18 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
         if (draw) renderer.render(scene, camera);
       },
       teleport,
-      blocked,
-      flamingos: FLAMINGOS,
-      info: () => renderer.info.render,
+      solids,
+      flamingos,
+      neighbors,
+      spots,
+      camera,
+      /** Builds everything, for a look round. */
+      build: () => {
+        while (world.update(pos.x, pos.z));
+      },
+      ratio: () => ratio,
+      draw: () => renderer.render(scene, camera),
+      info: () => ({ ...renderer.info.render, geometries: renderer.info.memory.geometries }),
       view: (y: number, p: number) => {
         yaw = y;
         pitch = p;
@@ -669,186 +715,53 @@ export function createGame(canvas: HTMLCanvasElement, opts: GameOptions) {
   };
 }
 
-function sky() {
-  const group = new THREE.Group();
-  const dome = new THREE.Mesh(
-    new THREE.SphereGeometry(380, 24, 16),
-    new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      depthWrite: false,
-      vertexShader: "varying vec3 p; void main(){ p = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }",
-      fragmentShader: /* glsl */ `
-        varying vec3 p;
-        void main() {
-          vec3 low = vec3(.27, .085, .21), mid = vec3(.045, .036, .15), high = vec3(.008, .011, .055);
-          vec3 c = mix(low, mid, smoothstep(-.02, .26, p.y));
-          c = mix(c, high, smoothstep(.2, .85, p.y));
-          float d = distance(p, normalize(vec3(-.62, .42, -.5)));
-          c += vec3(1.0, .93, .78) * smoothstep(.052, .047, d) + vec3(.35, .3, .5) * exp(-d * 7.0) * .55;
-          gl_FragColor = vec4(c, 1.0);
-          #include <colorspace_fragment>
-        }`,
-    }),
-  );
-  dome.position.x = -90;
-  dome.position.z = -60;
-  dome.renderOrder = -2;
-  const r = seeded(88);
-  const stars = new Float32Array(500 * 3);
-  for (let i = 0; i < 500; i++) {
-    const a = r() * 6.28;
-    const y = 0.12 + r() * 0.86;
-    const k = Math.sqrt(1 - y * y);
-    stars.set([Math.cos(a) * k * 360 - 90, y * 360, Math.sin(a) * k * 360 - 60], i * 3);
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.BufferAttribute(stars, 3));
-  const points = new THREE.Points(g, new THREE.PointsMaterial({ color: "#dfe4ff", size: 1.7, sizeAttenuation: false, transparent: true, opacity: 0.75, fog: false, depthWrite: false }));
-  points.renderOrder = -1;
-  group.add(dome, points);
-  return group;
-}
-
-/** Snow falls in a tile around the camera; the shader wraps it. */
-function snowfall() {
-  const n = 1400;
-  const r = seeded(12);
-  const p = new Float32Array(n * 3);
-  for (let i = 0; i < n; i++) p.set([(r() - 0.5) * 80, r() * 22, (r() - 0.5) * 80], i * 3);
-  const g = new THREE.BufferGeometry();
-  g.setAttribute("position", new THREE.BufferAttribute(p, 3));
-  const points = new THREE.Points(
-    g,
-    new THREE.ShaderMaterial({
-      uniforms: { uTime: uniforms.uTime, uScale: uniforms.uScale },
-      transparent: true,
-      depthWrite: false,
-      vertexShader: /* glsl */ `
-        uniform float uTime, uScale;
-        varying float a;
-        void main() {
-          vec3 p = position;
-          p.y = mod(p.y - uTime * (1.1 + fract(p.x * 7.3) * .8), 22.0);
-          vec3 w = (modelMatrix * vec4(p, 1.0)).xyz;
-          w.x += sin(uTime * .7 + position.z) * .6;
-          // Wrap around the camera so there is always some nearby.
-          w.xz = cameraPosition.xz + mod(w.xz - cameraPosition.xz + 40.0, 80.0) - 40.0;
-          vec4 mv = viewMatrix * vec4(w, 1.0);
-          gl_Position = projectionMatrix * mv;
-          gl_PointSize = clamp(.07 * uScale / -mv.z, 1.0, 9.0);
-          a = smoothstep(40.0, 25.0, -mv.z) * .75 * smoothstep(1.0, 3.0, -mv.z);
-        }`,
-      fragmentShader:
-        "varying float a; void main(){ float d = length(gl_PointCoord - .5) * 2.0; gl_FragColor = vec4(.93, .95, 1.0, a * smoothstep(1.0, .3, d)); }",
-    }),
-  );
-  points.frustumCulled = false;
-  return points;
-}
-
-function flamingoSleigh(geo: THREE.BufferGeometry, mats: ReturnType<typeof makeMaterials>) {
-  const g = new THREE.Group();
-  for (let i = 0; i < 6; i++) {
-    const m = new THREE.Mesh(geo, mats.plain);
-    m.position.set(1.8 + Math.floor(i / 2) * 1.35, Math.floor(i / 2) * 0.12, i % 2 ? 0.45 : -0.45);
-    m.scale.setScalar(1.15);
-    g.add(m);
-  }
-  const b = new Batch();
-  b.box(I, [-1.5, 0.35, -0.6], [0.7, 0.95, 0.6], "#c2223c");
-  b.box(I, [-1.55, 0.95, -0.65], [-1.1, 1.7, 0.65], "#c2223c");
-  for (const z of [-0.5, 0.5]) b.box(I, [-1.7, 0.1, z - 0.05], [1.1, 0.2, z + 0.05], "#ffc93c");
-  b.shape(new THREE.SphereGeometry(0.55, 12, 9), at(I, -0.55, 1.25, 0), "#d8283a");
-  b.shape(new THREE.SphereGeometry(0.28, 12, 9), at(I, -0.5, 1.95, 0), "#f0c4a4");
-  b.shape(new THREE.SphereGeometry(0.26, 10, 8), at(I, -0.36, 1.8, 0, [0.8, 1, 1]), "#ffffff");
-  b.shape(new THREE.ConeGeometry(0.28, 0.6, 12), at(I, -0.55, 2.35, 0, 1, 0, 0.2), "#d8283a");
-  g.add(new THREE.Mesh(b.geometry(), mats.plain));
-  const lights = new Bulbs();
-  // Reins, and enough bulbs to be seen from Keswick Road.
-  lights.line(I, [[0.7, 0.9, 0], [2, 0.75, 0], [4.8, 1, 0]], "#ffd98a", { gap: 0.25, size: 0.25 });
-  lights.line(I, [[-1.6, 0.15, 0.62], [1.1, 0.15, 0.62]], HOLIDAY, { gap: 0.25 });
-  lights.line(I, [[-1.6, 0.15, -0.62], [1.1, 0.15, -0.62]], HOLIDAY, { gap: 0.25 });
-  g.add(lights.points());
-  g.position.set(0, 8.9, 0);
-  return g;
-}
-
-function strollers(mats: ReturnType<typeof makeMaterials>) {
-  const r = seeded(410);
-  const skins = ["#f0c4a4", "#e8b48c", "#c98f6a", "#8a5a3c", "#6a4230"];
-  const coats = ["#c2313f", "#26408f", "#2f6b46", "#e0a021", "#5a2f6b", "#1fa39a", "#d8682a"];
-  const any = <T,>(l: T[]) => l[Math.floor(r() * l.length)];
-  return Array.from({ length: 12 }, (_, i) => {
-    const figure = new Figure(mats, { skin: any(skins), hair: any(coats), coat: any(coats), pants: any(["#1a1420", "#3a3040", "#26304f"]), glasses: any(["#1a1420", "#ffc93c", "#ff5fa2"]), rings: r() < 0.3 ? 5 + Math.floor(r() * 5) : 0 });
-    const k = 0.9 + r() * 0.14 - (i % 5 === 0 ? 0.28 : 0);
-    figure.group.scale.setScalar(k);
-    return { figure, x: -46 + r() * 92, z: (i % 2 ? 1 : -1) * (2.4 + r() * 2.2), dir: r() < 0.5 ? 1 : -1, speed: 0.8 + r() * 0.7, side: 0 };
+/** Every real shop on the map, and where to stand to look in its window. */
+function shopfronts() {
+  return map.buildings.flatMap((b) => {
+    if (!b.s?.length || !b.e.includes("2")) return [];
+    const f = frontOf(b);
+    return b.s.map(([name, kind, address], i) => {
+      const u = ((i + 0.5) / b.s!.length - 0.5) * f.w;
+      return { name, kind, address, x: f.x + f.nz * u + f.nx * 1.5, z: f.z - f.nx * u + f.nz * 1.5 };
+    });
   });
 }
 
-class Fireworks {
-  private static MAX = 900;
-  private p = new Float32Array(Fireworks.MAX * 3);
-  private v = new Float32Array(Fireworks.MAX * 3);
-  private c = new Float32Array(Fireworks.MAX * 3);
-  private d = new Float32Array(Fireworks.MAX * 3);
-  private life = new Float32Array(Fireworks.MAX);
-  private head = 0;
-  private wait = 0;
-  readonly points: THREE.Points;
-
-  constructor() {
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.BufferAttribute(this.p, 3));
-    g.setAttribute("color", new THREE.BufferAttribute(this.c, 3));
-    for (let i = 0; i < Fireworks.MAX; i++) this.d[i * 3 + 1] = -100;
-    g.setAttribute("data", new THREE.BufferAttribute(this.d, 3));
-    this.points = new THREE.Points(g, bulbMaterial());
-    this.points.frustumCulled = false;
+/** People out walking: some on 34th, some on the Avenue. */
+function strollers(mats: Materials) {
+  const r = seeded(410);
+  const skins = ["#f0c4a4", "#e8b48c", "#c98f6a", "#8a5a3c", "#6a4230"];
+  const coats = ["#c2313f", "#26408f", "#2f6b46", "#e0a021", "#6b3a86", "#1fa39a", "#d8682a", "#d8528c"];
+  const hives = ["#e9b949", "#b8452f", "#5a2f24", "#f0dcc0", "#d8682a", "#3a2030", "#e58ab8"];
+  const paths: { a: { x: number; z: number }; b: { x: number; z: number } }[] = [];
+  for (let i = 0; i < 11; i++) {
+    const across = (i % 2 ? 1 : -1) * (0.9 + r() * 2);
+    paths.push({ a: on34th(-46, across), b: on34th(46, across + (r() - 0.5)) });
   }
-  start() {
-    this.wait = 0;
-  }
-  maybe(dt: number, boom: () => void) {
-    this.wait -= dt;
-    if (this.wait > 0) return;
-    this.wait = 0.35 + Math.random() * 0.4;
-    const x = BALL_DROP.x + 26 + Math.random() * 30;
-    const y = 21 + Math.random() * 15;
-    const z = (Math.random() - 0.5) * 44;
-    const color = new THREE.Color(HOLIDAY[Math.floor(Math.random() * 6)]);
-    for (let i = 0; i < 90; i++) {
-      const k = this.head++ % Fireworks.MAX;
-      const a = i * 2.4;
-      const h = 1 - (i / 89) * 2;
-      const r = Math.sqrt(1 - h * h);
-      const s = 9 + Math.random() * 2;
-      this.p.set([x, y, z], k * 3);
-      this.v.set([Math.cos(a) * r * s, h * s + 1, Math.sin(a) * r * s], k * 3);
-      this.c.set([color.r, color.g, color.b], k * 3);
-      this.life[k] = 1;
-    }
-    this.points.geometry.attributes.color.needsUpdate = true;
-    boom();
-  }
-  update(dt: number) {
-    let any = false;
-    for (let k = 0; k < Fireworks.MAX; k++) {
-      if (this.life[k] <= 0) continue;
-      any = true;
-      this.life[k] -= dt * 0.55;
-      const i = k * 3;
-      for (let a = 0; a < 3; a++) {
-        this.v[i + a] *= 1 - dt * 0.9;
-        this.p[i + a] += this.v[i + a] * dt;
-      }
-      this.v[i + 1] -= dt * 2.4;
-      this.d[i] = Math.max(0, this.life[k]) * 1.7;
-    }
-    this.points.visible = any;
-    if (any) {
-      this.points.geometry.attributes.position.needsUpdate = true;
-      this.points.geometry.attributes.data.needsUpdate = true;
+  // The Avenue, a block at a time, on both sidewalks.
+  const line = [...along("West 36th Street", 4)].filter((p) => p.x < -86 && p.x > -545).sort((p, q) => q.x - p.x);
+  for (let i = 0; i + 12 < line.length; i += 9) {
+    const [p, q] = [line[i], line[i + 11]];
+    for (const s of i % 2 ? [1] : [-1, 1]) {
+      const o = s * (p.w / 2 + 2.1);
+      const n = Math.hypot(q.x - p.x, q.z - p.z);
+      const [nx, nz] = [-(q.z - p.z) / n, (q.x - p.x) / n];
+      paths.push({ a: { x: p.x + nx * o, z: p.z + nz * o }, b: { x: q.x + nx * o, z: q.z + nz * o } });
     }
   }
+  return paths.map(({ a, b }, i) => {
+    const beehive = r() < 0.55;
+    const figure = new Figure(mats, {
+      skin: pick(r, skins),
+      hair: pick(r, beehive ? hives : coats),
+      coat: pick(r, coats),
+      pants: pick(r, ["#1a1420", "#3a3040", "#26304f", "#5a2438"]),
+      glasses: pick(r, ["#1a1420", "#ffc93c", "#ff5fa2", "#26d0c0"]),
+      leopard: beehive && r() < 0.25,
+      rings: beehive ? 5 + Math.floor(r() * 6) : 0,
+      extra: beehive ? pick(r, ["bow", "flower", "scarf", "star"] as const) : undefined,
+    }, 1);
+    figure.group.scale.setScalar(0.92 + r() * 0.13 - (!beehive && i % 4 === 0 ? 0.26 : 0));
+    return { figure, a, b, length: Math.hypot(b.x - a.x, b.z - a.z), t: r(), dir: r() < 0.5 ? 1 : -1, speed: 0.8 + r() * 0.7, side: 0 };
+  });
 }

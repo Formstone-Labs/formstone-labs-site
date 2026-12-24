@@ -1,7 +1,10 @@
 import * as THREE from "three";
-import { seeded } from "./build";
+import { AREA, XMAS, paintLight } from "./lightmap";
+import { ALONG, HALF_BLOCK } from "./map";
+import { makeTextures } from "./textures";
 
-export const HOLIDAY = ["#ff3b4e", "#31e07a", "#3aa0ff", "#ffc93c", "#ff5fa2", "#ff8a2b"];
+export const HOLIDAY = ["#ff2438", "#1fe06a", "#2f8dff", "#ffb81c", "#ff4a9c", "#ff7a1a"];
+export const SKY = { low: "#6d3660", fog: "#2a2350" };
 
 /** Shared by every shader in the scene. */
 export const uniforms = {
@@ -10,205 +13,375 @@ export const uniforms = {
   uWave: { value: -10 },
   uScale: { value: 600 },
   uTwinkle: { value: 1 },
+  uTown: { value: null as THREE.Texture | null },
+  uShade: { value: null as THREE.Texture | null },
+  uXmas: { value: null as THREE.Texture | null },
+  uArea: { value: new THREE.Vector3(AREA.x, AREA.z, 1 / AREA.size) },
+  uAlong: { value: new THREE.Vector4(ALONG.x, ALONG.z, 1 / XMAS.along, 1 / XMAS.across) },
+  /** Three mixes fog in after the conversion to sRGB, so these shaders do too. */
+  uFogColor: { value: new THREE.Color(SKY.fog).convertLinearToSRGB() },
+  uFog: { value: new THREE.Vector2(60, 250) },
 };
 
-/**
- * Hundreds of real lights would melt a phone, so street lamps, shop windows and
- * the 34th Street glow are worked out from world position in the shader.
- */
-const LIGHT_FIELD = /* glsl */ `
+/** Light at a point: lamps and windows, then the 700 block once somebody throws the switch. */
+export const LIGHT = /* glsl */ `
+uniform sampler2D uTown, uShade, uXmas;
+uniform vec3 uArea;
+uniform vec4 uAlong;
 uniform float uWave;
 uniform float uTime;
-varying vec3 vWPos;
-varying vec3 vWNor;
-vec3 holiday(float i) {
-  float k = mod(i, 6.0);
-  if (k < 1.0) return vec3(1.0, .22, .24);
-  if (k < 2.0) return vec3(1.0, .66, .2);
-  if (k < 3.0) return vec3(.2, .85, .45);
-  if (k < 4.0) return vec3(1.0, .32, .62);
-  if (k < 5.0) return vec3(.25, .55, 1.0);
-  return vec3(1.0, .5, .16);
-}
-vec3 neighborhoodLight(vec3 p, vec3 n) {
-  vec3 sum = vec3(0.0);
-  for (int i = 0; i < 4; i++) {
-    float sz = -45.0 * float(i);
-    float cell = floor((p.x - 10.0) / 24.0);
-    float side = mod(cell, 2.0) < 1.0 ? 1.0 : -1.0;
-    vec3 lamp = vec3((cell + .5) * 24.0 + 10.0, 5.2, sz + side * 5.6);
-    vec3 d = lamp - p;
-    float nl = max(dot(n, normalize(d)), 0.0) * .8 + .2;
-    sum += vec3(1.0, .7, .38) * nl * 1.9 * (1.0 - smoothstep(6.0, 12.0, abs(d.x))) / (1.0 + dot(d, d) * .06);
+vec3 lightAt(vec3 p, vec3 n) {
+  vec2 q = p.xz + n.xz * 1.3;
+  float tall = exp(-max(0.0, p.y - 5.0) * .3) * mix(1.0, .55 + .45 * smoothstep(0.0, 4.5, p.y), abs(n.y) < .5 ? 1.0 : 0.0);
+  vec3 sum = texture2D(uTown, (q - uArea.xy) * uArea.z).rgb;
+  sum = sum * sum * 1.5 * tall + sum * .32 * tall;
+  float along = dot(q, uAlong.xy);
+  float across = dot(q, vec2(-uAlong.y, uAlong.x));
+  float reach = smoothstep(0.0, 9.0, uWave - (along + ${HALF_BLOCK.toFixed(1)}));
+  vec2 uv = vec2(along * uAlong.z, across * uAlong.w) + .5;
+  if (reach > 0.0 && uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0) {
+    vec3 x = texture2D(uXmas, uv).rgb;
+    sum += (x * x * 1.25 + x * .28) * reach * exp(-max(0.0, p.y - 9.0) * .16);
   }
-  float av = abs(p.z + 90.0);
-  sum += vec3(1.0, .62, .42) * .55 * smoothstep(1.0, 8.0, av) * (1.0 - smoothstep(10.2, 12.0, av)) * exp(-p.y * .28);
-  float reach = smoothstep(0.0, 9.0, uWave - (p.x + 60.0)) * smoothstep(64.0, 54.0, abs(p.x));
-  float dz = abs(p.z);
-  float band = 1.0 - smoothstep(12.5, 17.0, dz);
-  float h = p.x / 6.0 + (p.z > 0.0 ? 2.5 : 0.0);
-  float f = smoothstep(.25, .75, fract(h));
-  vec3 c = mix(holiday(floor(h)), holiday(floor(h) + 1.0), f);
-  c = mix(c, vec3(1.0, .7, .42), .34);
-  sum += reach * band * c * (.3 + .85 * smoothstep(1.0, 11.0, dz)) * (.35 + .65 * exp(-p.y * .1));
   return sum;
 }
+float shadeAt(vec3 p) { return texture2D(uShade, (p.xz - uArea.xy) * uArea.z).r; }
 `;
 
-export function lit(params: THREE.MeshLambertMaterialParameters = {}) {
-  const material = new THREE.MeshLambertMaterial({ vertexColors: true, ...params });
-  material.onBeforeCompile = (shader) => {
-    shader.uniforms.uTime = uniforms.uTime;
-    shader.uniforms.uWave = uniforms.uWave;
+type Finish = { map?: THREE.Texture; normalMap?: THREE.Texture; relief?: number; ground?: boolean; road?: boolean; rim?: number; color?: string };
+
+/** Lambert, plus the painted light, contact shading and a rim for people. */
+export function lit({ map, normalMap, relief = 1, ground, road, rim = 0, color }: Finish = {}) {
+  const m = new THREE.MeshLambertMaterial({ vertexColors: true, ...(map && { map }), ...(normalMap && { normalMap }), ...(color && { color }) });
+  if (normalMap) m.normalScale.setScalar(relief);
+  m.defines = {};
+  if (ground) m.defines.GROUND = "";
+  if (road) m.defines.ROAD = "";
+  if (rim) m.defines.RIM = rim.toFixed(2);
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, uniforms);
     shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", "#include <common>\nvarying vec3 vWPos;\nvarying vec3 vWNor;")
+      .replace("#include <common>", "#include <common>\nvarying vec3 vAt;\nvarying vec3 vOut;")
       .replace(
-        "#include <begin_vertex>",
-        "#include <begin_vertex>\nvWPos = (modelMatrix * vec4(position, 1.0)).xyz;\nvWNor = normalize(mat3(modelMatrix) * normal);",
+        "#include <color_vertex>",
+        `vColor = color;
+        #ifdef USE_INSTANCING_COLOR
+          // Only the bodywork takes the paint. Tires, glass and snow keep their own colour.
+          if (min(color.r, min(color.g, color.b)) > .99) vColor.rgb *= instanceColor.rgb;
+        #endif`,
+      )
+      .replace(
+        "#include <project_vertex>",
+        `#include <project_vertex>
+        vec4 wAt = vec4(transformed, 1.0);
+        vec3 wOut = objectNormal;
+        #ifdef USE_INSTANCING
+          wAt = instanceMatrix * wAt;
+          wOut = mat3(instanceMatrix) * wOut;
+        #endif
+        vAt = (modelMatrix * wAt).xyz;
+        vOut = normalize(mat3(modelMatrix) * wOut);`,
       );
     shader.fragmentShader = shader.fragmentShader
-      .replace("#include <common>", `#include <common>\n${LIGHT_FIELD}`)
+      .replace("#include <common>", `#include <common>\nvarying vec3 vAt;\nvarying vec3 vOut;\n${LIGHT}`)
       .replace(
         "#include <aomap_fragment>",
-        "#include <aomap_fragment>\nreflectedLight.indirectDiffuse += diffuseColor.rgb * neighborhoodLight(vWPos, normalize(vWNor));",
+        /* glsl */ `#include <aomap_fragment>
+        vec3 flatN = normalize(vOut);
+        vec3 bumpN = inverseTransformDirection(normal, viewMatrix);
+        // The light comes from up and out, so relief catches it.
+        vec3 from = normalize(flatN * .55 + vec3(.25, .9, .2));
+        float relief = clamp(1.0 + (dot(bumpN, from) - dot(flatN, from)) * 1.7, .25, 1.9);
+        vec3 lamp = lightAt(vAt, flatN) * relief;
+        #ifdef GROUND
+          float ao = shadeAt(vAt);
+        #else
+          float ao = mix(.5, 1.0, smoothstep(-.1, 1.5, vAt.y));
+        #endif
+        reflectedLight.directDiffuse *= ao;
+        reflectedLight.indirectDiffuse *= ao;
+        reflectedLight.indirectDiffuse += diffuseColor.rgb * lamp * mix(ao, 1.0, .35);
+        vec3 toEye = normalize(cameraPosition - vAt);
+        #ifdef ROAD
+          // Wet: darker, with the sky sliding across it at a low angle.
+          float grazing = pow(1.0 - clamp(toEye.y, 0.0, 1.0), 4.0);
+          float puddle = smoothstep(.35, .75, texture2D(normalMap, vAt.xz * .021).x + .22 * sin(vAt.x * .11) * sin(vAt.z * .17));
+          reflectedLight.indirectDiffuse += vec3(.16, .1, .2) * grazing * (.35 + .65 * puddle) * ao + lamp * grazing * .22;
+        #endif
+        #ifdef RIM
+          // A little light of their own, so a face is never lost in the dark.
+          reflectedLight.indirectDiffuse += diffuseColor.rgb * vec3(.3, .25, .26) * (1.0 - .5 * smoothstep(.1, .7, dot(lamp, vec3(.33))));
+          float edge = pow(1.0 - clamp(dot(toEye, bumpN), 0.0, 1.0), 3.0);
+          reflectedLight.indirectDiffuse += edge * (lamp * .75 + vec3(.1, .11, .24)) * RIM;
+        #endif`,
       );
   };
-  material.customProgramCacheKey = () => "neighborhood";
-  return material;
+  m.customProgramCacheKey = () => JSON.stringify(m.defines);
+  return m;
 }
 
-function canvasTexture(size: number, draw: (c: CanvasRenderingContext2D, s: number) => void) {
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = size;
-  draw(canvas.getContext("2d")!, size);
-  const t = new THREE.CanvasTexture(canvas);
-  t.wrapS = t.wrapT = THREE.RepeatWrapping;
-  t.colorSpace = THREE.SRGBColorSpace;
-  t.anisotropy = 4;
-  return t;
-}
-const grey = (v: number) => `rgb(${v},${v},${v})`;
-
-/** Textures are greyscale where the house colour comes from the vertices. */
-export function makeMaterials() {
-  const r = seeded(36);
-  const brick = canvasTexture(256, (c, s) => {
-    c.fillStyle = grey(165);
-    c.fillRect(0, 0, s, s);
-    const h = s / 16;
-    for (let y = 0; y < 16; y++)
-      for (let x = -1; x < 8; x++) {
-        c.fillStyle = grey(205 + r() * 50);
-        c.fillRect(x * 32 + (y % 2) * 16 + 1, y * h + 1, 30, h - 2);
-      }
-  });
-  const formstone = canvasTexture(512, (c, s) => {
-    c.fillStyle = "#cfc6b6";
-    c.fillRect(0, 0, s, s);
-    const tones = ["#c4a67d", "#8b8178", "#a69882", "#9b9b82", "#b8a88a", "#a39a8c", "#d2bd98"];
-    const rows = [64, 44, 72, 52, 60, 40, 76, 48, 56];
-    let y = 0;
-    for (const h of rows) {
-      let x = 0;
-      while (x < s) {
-        const left = s - x;
-        const w = left < 130 ? left : 48 + r() * 72;
-        c.fillStyle = tones[Math.floor(r() * tones.length)];
-        c.beginPath();
-        c.roundRect(x + 3, y + 3, w - 6, h - 6, 9);
-        c.fill();
-        c.fillStyle = "rgba(255,255,255,.22)";
-        c.fillRect(x + 10, y + 5, w - 20, 5);
-        c.fillStyle = "rgba(40,25,20,.25)";
-        c.fillRect(x + 9, y + h - 10, w - 18, 5);
-        x += w;
-      }
-      y += h;
-    }
-  });
-  const siding = canvasTexture(128, (c, s) => {
-    for (let y = 0; y < 8; y++) {
-      const g = c.createLinearGradient(0, y * 16, 0, y * 16 + 16);
-      g.addColorStop(0, grey(255));
-      g.addColorStop(0.85, grey(215));
-      g.addColorStop(1, grey(130));
-      c.fillStyle = g;
-      c.fillRect(0, y * 16, s, 16);
-    }
-  });
-  const speckle = canvasTexture(256, (c, s) => {
-    c.fillStyle = grey(232);
-    c.fillRect(0, 0, s, s);
-    for (let i = 0; i < 3500; i++) {
-      c.fillStyle = grey(190 + r() * 65);
-      c.fillRect(r() * s, r() * s, 2, 2);
-    }
-  });
-  const leopard = canvasTexture(256, (c, s) => {
-    c.fillStyle = "#e3a85c";
-    c.fillRect(0, 0, s, s);
-    for (let y = 0; y < 8; y++)
-      for (let x = 0; x < 8; x++) {
-        const px = x * 32 + (y % 2) * 16 + r() * 8;
-        const py = y * 32 + r() * 8 + 12;
-        c.fillStyle = "#a8662a";
-        c.beginPath();
-        c.arc(px, py, 7, 0, 7);
-        c.fill();
-        c.strokeStyle = "#2f1a10";
-        c.lineWidth = 5;
-        c.beginPath();
-        const a = r() * 6;
-        c.arc(px, py, 10, a, a + 2);
-        c.stroke();
-        c.beginPath();
-        c.arc(px, py, 10, a + 2.8, a + 4.9);
-        c.stroke();
-      }
-  });
+export function makeMaterials(phone: boolean, aniso: number) {
+  const light = paintLight();
+  uniforms.uTown.value = light.town;
+  uniforms.uShade.value = light.shade;
+  uniforms.uXmas.value = light.xmas;
+  const t = makeTextures(phone ? 768 : 1024, aniso);
   return {
-    brick: lit({ map: brick }),
-    formstone: lit({ map: formstone }),
-    siding: lit({ map: siding }),
-    ground: lit({ map: speckle }),
-    leopard: lit({ map: leopard }),
+    brick: lit(t.brick),
+    formstone: lit(t.formstone),
+    siding: lit(t.siding),
+    asphalt: lit({ ...t.asphalt, ground: true, road: true, relief: 0.8 }),
+    walk: lit({ ...t.walk, ground: true }),
+    snow: lit({ ...t.snow, ground: true, relief: 0.9 }),
     plain: lit(),
-    /** Windows, bulbs and anything that makes its own light. */
+    hair: lit({ ...t.hair, rim: 1 }),
+    leopard: lit({ map: t.leopard, rim: 0.9 }),
+    person: lit({ rim: 0.9 }),
+    /** Bulbs, lit signs and anything that makes its own light. */
     glow: new THREE.MeshBasicMaterial({ vertexColors: true }),
   };
 }
 export type Materials = ReturnType<typeof makeMaterials>;
-export type Surface = keyof Materials;
+
+const FOG_VERT = "varying float vFog;";
+const FOG_FRAG = "varying float vFog; uniform vec2 uFog; uniform vec3 uFogColor;";
+const FOG_APPLY = "gl_FragColor.rgb = mix(gl_FragColor.rgb, uFogColor, smoothstep(uFog.x, uFog.y, vFog));";
+
+/**
+ * Windows are one quad each. The frame, the glass, the curtains and the room
+ * behind them are drawn by the shader, so they stay sharp with your nose on the pane.
+ */
+export function windowMaterial() {
+  return new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: /* glsl */ `
+      attribute vec4 pane; // width, height, seed, kind
+      attribute vec3 trim;
+      varying vec2 vUv;
+      // Flat, or the rooms are drawn with a slightly different seed at every pixel.
+      flat varying vec4 vPane;
+      varying vec3 vTrim, vRay, vAt, vOut;
+      ${FOG_VERT}
+      void main() {
+        vUv = uv;
+        vPane = pane;
+        vTrim = trim;
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vec3 d = w.xyz - cameraPosition;
+        vRay = vec3(dot(d, vec3(normal.z, 0.0, -normal.x)), d.y, dot(d, normal));
+        vAt = w.xyz;
+        vOut = normal;
+        vec4 mv = viewMatrix * w;
+        vFog = -mv.z;
+        gl_Position = projectionMatrix * mv;
+      }`,
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      flat varying vec4 vPane;
+      varying vec3 vTrim, vRay, vAt, vOut;
+      ${FOG_FRAG}
+      ${LIGHT}
+      float hash(float n) { return fract(sin(n * 127.1) * 43758.5453); }
+      float rect(vec2 p, vec2 c, vec2 h, float aa) {
+        vec2 d = abs(p - c) - h;
+        return 1.0 - smoothstep(-aa, aa, max(d.x, d.y));
+      }
+      void main() {
+        float aa = max(length(fwidth(vUv)) * .6, .001);
+        vec2 size = vPane.xy;
+        float seed = vPane.z;
+        float kind = vPane.w; // 0 dark, 1 lit, 2 shop, 3 door light
+        vec2 p = vUv;
+        vec3 street = lightAt(vAt, vOut);
+        vec3 day = vec3(.075, .08, .16) + street;
+        // --- The room, found by following the ray to its walls.
+        vec3 d = normalize(vRay);
+        vec3 col;
+        float deep = kind > 1.5 && kind < 2.5 ? 4.2 : 3.0;
+        vec2 lo = vec2(-.7 - hash(seed) * .6, kind > 1.5 ? -.6 : -.8), hi = size + vec2(.7 + hash(seed + 1.0) * .6, .55);
+        float tx = ((d.x > 0.0 ? hi.x : lo.x) - p.x) / (abs(d.x) < 1e-4 ? 1e-4 : d.x);
+        float ty = ((d.y > 0.0 ? hi.y : lo.y) - p.y) / (abs(d.y) < 1e-4 ? 1e-4 : d.y);
+        float tz = -deep / min(d.z, -1e-3);
+        float t = min(tx, min(ty, tz));
+        vec3 h = vec3(p, 0.0) + d * t;
+        float soft = aa * (1.0 + t * .5);
+        vec3 paint = mix(vec3(.95, .62, .34), hash(seed + 2.0) < .5 ? vec3(.62, .72, .5) : vec3(.9, .42, .42), hash(seed + 3.0) * .55);
+        vec3 bulb = vec3(size.x * .5, hi.y - .35, -deep * .55);
+        float glow = 1.5 / (1.0 + .5 * dot(h - bulb, h - bulb));
+        if (t == ty) col = d.y > 0.0 ? vec3(.95, .85, .7) : vec3(.34, .18, .1);
+        else {
+          col = paint * (h.y < .15 ? .7 : 1.0);
+          if (t == tz) {
+            vec2 c = vec2(size.x * (.3 + .4 * hash(seed + 4.0)), size.y * .62);
+            if (kind > 1.5 && kind < 2.5) {
+              // Shelves of stock.
+              vec2 g = vec2(h.x * 3.2, h.y * 1.7);
+              float id = hash(floor(g.x) * 3.1 + floor(g.y) * 17.0 + seed);
+              vec2 f = fract(g);
+              float item = step(.12, f.x) * step(f.x, .88) * step(.07, f.y) * step(f.y, .3 + id * .55);
+              vec3 stock = .5 + .5 * cos(6.283 * (id * 3.0 + vec3(0.0, .33, .67)));
+              col = mix(col, stock * vec3(1.0, .8, .65), item * .85 * step(0.0, h.y));
+              col = mix(col, vec3(.3, .16, .08), step(f.y, .07));
+            } else {
+              vec2 fr = vec2(.34, .26);
+              col = mix(col, vec3(.2, .1, .06), rect(h.xy, c, fr + .05, soft));
+              col = mix(col, .5 + .45 * cos(seed * 9.0 + h.y * 9.0 + vec3(0.0, 1.0, 2.2)), rect(h.xy, c, fr, soft));
+            }
+          }
+        }
+        col *= glow;
+        // Something standing just inside: a tree at home, a display in a shop.
+        float tn = -(kind > 1.5 ? .7 : .9) / min(d.z, -1e-3);
+        if (tn < t) {
+          vec2 q = p + d.xy * tn;
+          if (kind < 1.5 && hash(seed + 5.0) > .55) {
+            q -= vec2(size.x * .5, -.35);
+            float yy = q.y / 1.75;
+            float tier = fract(yy * 4.0);
+            float w = (1.0 - yy) * .55 * (.78 + .3 * (1.0 - tier));
+            float inTree = (1.0 - smoothstep(w - soft, w + soft, abs(q.x))) * step(0.0, yy) * step(yy, 1.0);
+            col = mix(col, vec3(.035, .13, .07) * 1.2, inTree);
+            vec2 g = q * 8.5;
+            float id = hash(floor(g.x) * 7.0 + floor(g.y) * 31.0 + seed);
+            float dotted = 1.0 - smoothstep(.16, .3, length(fract(g) - .5));
+            vec3 hue = .5 + .5 * cos(6.283 * (id + vec3(0.0, .33, .67)));
+            col += inTree * dotted * step(.45, id) * hue * 2.2 * (.6 + .4 * sin(uTime * 2.0 + id * 40.0));
+            col += vec3(1.6, 1.2, .4) * (1.0 - smoothstep(.03, .09, length(q - vec2(0.0, 1.75))));
+          } else if (kind > 1.5 && kind < 2.5) {
+            float n = floor(q.x / .8);
+            float id = hash(n + seed * 3.0);
+            vec2 f = vec2(fract(q.x / .8) - .5, q.y);
+            float tall = .35 + id * .75;
+            // Vases, lamps, busts and whatever else turns on a lathe.
+            float k = clamp(f.y / tall, 0.0, 1.0);
+            float turn = .5 + .5 * sin(k * (4.0 + 7.0 * hash(id * 5.0)) + id * 40.0);
+            float girth = (.07 + .15 * turn) * smoothstep(1.0, .93, k) + .012;
+            float body = (1.0 - smoothstep(girth - soft, girth + soft, abs(f.x * .8))) * step(0.0, f.y) * step(f.y, tall);
+            float shine = .72 + .5 * smoothstep(girth, 0.0, abs(f.x * .8 + girth * .35));
+            vec3 hue = .5 + .42 * cos(6.283 * (id * 2.0 + vec3(0.0, .33, .67)));
+            col = mix(col, mix(vec3(dot(hue, vec3(.33))), hue, .62) * vec3(1.05, .95, .85) * shine, body * .96);
+          }
+        }
+        if (kind < 1.5) {
+          // Curtains, or a shade pulled part way.
+          float fold = .82 + .18 * sin(p.x * 46.0 + sin(p.y * 2.0) * .6);
+          float drawn = size.x * (.12 + .2 * hash(seed + 6.0));
+          float edge = drawn * (1.0 - .35 * smoothstep(size.y, 0.0, p.y));
+          vec3 cloth = mix(vec3(1.0, .82, .6), hash(seed + 7.0) < .4 ? vec3(.95, .45, .4) : vec3(1.0, .93, .8), .6) * fold;
+          if (hash(seed + 8.0) < .7) col = mix(col, cloth * .85, 1.0 - smoothstep(edge - aa, edge + aa, min(p.x, size.x - p.x)));
+          float pull = size.y * (.62 + .35 * hash(seed + 9.0));
+          col = mix(col, vec3(1.0, .8, .52) * .95, smoothstep(pull - aa, pull + aa, p.y));
+        }
+        if (kind > 2.5) col = vec3(1.25, .82, .4) * (.75 + .25 * p.y / size.y);
+        // Lamplight, not daylight.
+        col *= kind > 1.5 && kind < 2.5 ? vec3(1.0, .74, .44) : vec3(.98, .6, .27);
+        if (kind < .5) col *= .035;
+        // --- Glass.
+        float facing = clamp(-d.z, 0.0, 1.0);
+        float fres = .05 + .6 * pow(1.0 - facing, 4.0);
+        vec3 mirrored = mix(vec3(.24, .13, .24), vec3(.05, .06, .17), clamp(d.y * 2.0 + .35, 0.0, 1.0)) + street * .3;
+        float sheen = smoothstep(.02, .0, abs(fract((p.x * .8 + p.y) * .33 + hash(seed)) - .5) - .07) * .05;
+        col = mix(col, mirrored, fres) + sheen * (day + .15);
+        // --- Woodwork.
+        float wood = 0.0;
+        float rail = kind > 1.5 ? .05 : .045;
+        vec2 e = min(p, size - p);
+        wood = max(wood, 1.0 - smoothstep(rail - aa, rail + aa, min(e.x, e.y)));
+        if (kind < 1.5) {
+          wood = max(wood, 1.0 - smoothstep(.026 - aa, .026 + aa, abs(p.y - size.y * .5)));
+          if (hash(floor(seed)) < .6) wood = max(wood, 1.0 - smoothstep(.013 - aa, .013 + aa, abs(p.x - size.x * .5)));
+        } else if (kind < 2.5) {
+          float bay = size.x / max(1.0, floor(size.x / 1.5 + .5));
+          wood = max(wood, 1.0 - smoothstep(.028 - aa, .028 + aa, abs(mod(p.x + bay * .5, bay) - bay * .5)));
+          wood = max(wood, 1.0 - smoothstep(.028 - aa, .028 + aa, abs(p.y - size.y + .5)));
+        }
+        float casing = 1.0 - rect(p, size * .5, size * .5, aa);
+        float groove = 1.0 - .35 * (1.0 - smoothstep(0.0, .02 + aa, abs(e.x < e.y ? e.x : e.y)));
+        col = mix(col, vTrim * day * 1.15 * groove, max(wood, casing));
+        // A line of snow on the sill and the middle rail.
+        float drift = .035 + .02 * sin(p.x * 9.0 + seed) + .05 * smoothstep(size.x * .3, 0.0, e.x);
+        float snow = smoothstep(aa, -aa, abs(p.y - drift * .5) - drift * .5) * step(0.0, p.x) * step(p.x, size.x);
+        if (kind < 2.5) col = mix(col, vec3(.95, .97, 1.0) * (day * 1.2 + .05), snow);
+        gl_FragColor = vec4(col, 1.0);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        ${FOG_APPLY}
+      }`,
+  });
+}
+
+/** Quads for windowMaterial. Texture coordinates are metres from the pane's lower left corner. */
+export class Windows {
+  private pos: number[] = [];
+  private nor: number[] = [];
+  private uv: number[] = [];
+  private pane: number[] = [];
+  private trim: number[] = [];
+  private idx: number[] = [];
+  private c = new THREE.Color();
+  get count() {
+    return this.idx.length;
+  }
+  add(m: THREE.Matrix4, x: number, y: number, z: number, w: number, h: number, kind: 0 | 1 | 2 | 3, seed: number, trim: string) {
+    const e = m.elements;
+    const b = this.pos.length / 3;
+    const pad = 0.1;
+    for (const [u, v] of [[-pad, -pad], [w + pad, -pad], [w + pad, h + pad], [-pad, h + pad]]) {
+      const [lx, ly] = [x - w / 2 + u, y + v];
+      this.pos.push(e[0] * lx + e[4] * ly + e[8] * z + e[12], e[1] * lx + e[5] * ly + e[9] * z + e[13], e[2] * lx + e[6] * ly + e[10] * z + e[14]);
+      this.nor.push(e[8], e[9], e[10]);
+      this.uv.push(u, v);
+      this.pane.push(w, h, seed, kind);
+      this.c.set(trim);
+      this.trim.push(this.c.r, this.c.g, this.c.b);
+    }
+    this.idx.push(b, b + 1, b + 2, b, b + 2, b + 3);
+  }
+  geometry() {
+    const g = new THREE.BufferGeometry();
+    const f = (name: string, a: number[], n: number) => g.setAttribute(name, new THREE.Float32BufferAttribute(a, n));
+    f("position", this.pos, 3);
+    f("normal", this.nor, 3);
+    f("uv", this.uv, 2);
+    f("pane", this.pane, 4);
+    f("trim", this.trim, 3);
+    g.setIndex(this.idx);
+    return g;
+  }
+}
 
 /** Every sign and mural, painted into one texture. */
 export class SignPainter {
   private canvas = document.createElement("canvas");
   private c: CanvasRenderingContext2D;
-  private x = 0;
-  private y = 0;
-  private shelf = 0;
-  static SIZE = 2048;
+  private shelves: { x: number; y: number; h: number }[] = [];
+  private bottom = 0;
+  private painted = new Map<string, [number, number, number, number]>();
+  private t?: THREE.CanvasTexture;
+  static W = 4096;
+  static H = 2560;
 
   constructor(
-    readonly script: string,
-    readonly sans: string,
+    readonly fonts: { script: string; sans: string; deco: string; block: string },
+    private aniso: number,
   ) {
-    this.canvas.width = this.canvas.height = SignPainter.SIZE;
+    this.canvas.width = SignPainter.W;
+    this.canvas.height = SignPainter.H;
     this.c = this.canvas.getContext("2d")!;
   }
 
   /** Paints a w×h tile and returns its texture coordinates for Batch.quad. */
   paint(w: number, h: number, draw: (c: CanvasRenderingContext2D, w: number, h: number) => void) {
-    const S = SignPainter.SIZE;
-    if (this.x + w > S) {
-      this.x = 0;
-      this.y += this.shelf + 4;
-      this.shelf = 0;
+    const { W, H } = SignPainter;
+    let shelf = this.shelves.find((q) => q.h >= h && q.h < h * 1.3 && q.x + w <= W);
+    if (!shelf) {
+      if (this.bottom + h > H) throw new Error("Sign texture is full: make some signs smaller");
+      shelf = { x: 0, y: this.bottom, h };
+      this.shelves.push(shelf);
+      this.bottom += h + 8;
     }
-    if (this.y + h > S) throw new Error("Sign texture is full: make some signs smaller");
-    const { x, y } = this;
-    this.x += w + 4;
-    this.shelf = Math.max(this.shelf, h);
+    const { x, y } = shelf;
+    shelf.x += w + 8;
     this.c.save();
     this.c.translate(x, y);
     this.c.beginPath();
@@ -216,46 +389,56 @@ export class SignPainter {
     this.c.clip();
     draw(this.c, w, h);
     this.c.restore();
-    return [x / S, 1 - (y + h) / S, (x + w) / S, 1 - y / S] as [number, number, number, number];
+    if (this.t) this.t.needsUpdate = true;
+    return [(x + 1) / W, 1 - (y + h - 1) / H, (x + w - 1) / W, 1 - (y + 1) / H] as [number, number, number, number];
   }
 
   sign(
     text: string,
-    { bg = "#7a3030", fg = "#fff6e4", w = 400, h = 84, script = true, border = "" } = {},
+    { bg = "#7a3030", fg = "#fff6e4", w = 480, h = 96, font = "script", border = "", shadow = "rgba(0,0,0,.35)" }: { bg?: string; fg?: string; w?: number; h?: number; font?: "script" | "sans" | "deco" | "block"; border?: string; shadow?: string } = {},
   ) {
-    return this.paint(w, h, (c) => {
+    const key = [text, bg, fg, w, h, font, border].join("|");
+    const seen = this.painted.get(key);
+    if (seen) return seen;
+    const uv = this.paint(w, h, (c) => {
       c.fillStyle = bg;
       c.fillRect(0, 0, w, h);
       if (border) {
         c.strokeStyle = border;
-        c.lineWidth = 5;
-        c.strokeRect(6, 6, w - 12, h - 12);
+        c.lineWidth = h * 0.035;
+        c.strokeRect(h * 0.08, h * 0.08, w - h * 0.16, h - h * 0.16);
       }
-      let size = h * (script ? 0.72 : 0.5);
-      const font = () =>
-        (c.font = script ? `400 ${size}px ${this.script}` : `700 ${size}px ${this.sans}`);
-      font();
-      while (c.measureText(text).width > w - 40) {
-        size -= 2;
-        font();
+      let size = h * { script: 0.72, sans: 0.56, deco: 0.62, block: 0.5 }[font];
+      const set = () => (c.font = `${font === "sans" ? 700 : 400} ${size}px ${this.fonts[font]}`);
+      set();
+      while (c.measureText(text).width > w - h * 0.4) {
+        size -= 1;
+        set();
       }
-      c.fillStyle = fg;
       c.textAlign = "center";
       c.textBaseline = "middle";
-      c.fillText(text, w / 2, h / 2 + 2);
+      c.fillStyle = shadow;
+      c.fillText(text, w / 2 + h * 0.025, h / 2 + h * 0.055);
+      c.fillStyle = fg;
+      c.fillText(text, w / 2, h / 2 + h * 0.025);
     });
+    this.painted.set(key, uv);
+    return uv;
   }
 
   material() {
-    const t = new THREE.CanvasTexture(this.canvas);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = 4;
-    return new THREE.MeshBasicMaterial({ map: t, vertexColors: true });
+    this.t = new THREE.CanvasTexture(this.canvas);
+    this.t.colorSpace = THREE.SRGBColorSpace;
+    this.t.anisotropy = this.aniso;
+    return new THREE.MeshBasicMaterial({ map: this.t, vertexColors: true });
   }
 }
 
-/** Every Christmas bulb in the neighborhood: one draw call. */
+/** Every Christmas bulb: one draw call for the lights and one for their reflections in the road. */
 export class Bulbs {
+  get count() {
+    return this.pos.length / 3;
+  }
   private pos: number[] = [];
   private col: number[] = [];
   private data: number[] = [];
@@ -266,40 +449,29 @@ export class Bulbs {
   add(m: THREE.Matrix4, x: number, y: number, z: number, color: string, size = 0.34, on?: number) {
     this.v.set(x, y, z).applyMatrix4(m);
     this.color.set(color);
-    const street = Math.abs(this.v.z) < 21 && Math.abs(this.v.x) < 62;
-    this.pos.push(this.v.x, this.v.y, this.v.z);
+    const { x: X, z: Z } = this.v;
+    const along = X * ALONG.x + Z * ALONG.z;
+    const block = Math.abs(Z * ALONG.x - X * ALONG.z) < 24 && Math.abs(along) < HALF_BLOCK + 4;
+    this.pos.push(X, this.v.y, Z);
     this.col.push(this.color.r, this.color.g, this.color.b);
-    this.data.push(size, on ?? (street ? this.v.x + 60 : -100), Math.random() * 6.28);
+    this.data.push(size, on ?? (block ? along + HALF_BLOCK : -100), Math.random() * 6.28);
   }
 
-  line(
-    m: THREE.Matrix4,
-    points: [number, number, number][],
-    colors: string | string[],
-    { gap = 0.42, size = 0.34 } = {},
-  ) {
+  line(m: THREE.Matrix4, points: [number, number, number][], colors: string | string[], { gap = 0.4, size = 0.34 } = {}) {
     const list = Array.isArray(colors) ? colors : [colors];
     let n = 0;
     for (let i = 0; i < points.length - 1; i++) {
       const [a, b] = [points[i], points[i + 1]];
-      const len = Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
-      const steps = Math.max(1, Math.round(len / gap));
+      const steps = Math.max(1, Math.round(Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]) / gap));
       for (let s = i ? 1 : 0; s <= steps; s++) {
         const t = s / steps;
-        this.add(
-          m,
-          a[0] + (b[0] - a[0]) * t,
-          a[1] + (b[1] - a[1]) * t,
-          a[2] + (b[2] - a[2]) * t,
-          list[n++ % list.length],
-          size,
-        );
+        this.add(m, a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, list[n++ % list.length], size);
       }
     }
   }
 
-  ring(m: THREE.Matrix4, x: number, y: number, z: number, r: number, colors: string | string[], from = 0, to = Math.PI * 2, gap = 0.3) {
-    const n = Math.max(6, Math.round((r * Math.abs(to - from)) / 0.25));
+  ring(m: THREE.Matrix4, x: number, y: number, z: number, r: number, colors: string | string[], from = 0, to = Math.PI * 2, gap = 0.2) {
+    const n = Math.max(6, Math.round((r * Math.abs(to - from)) / gap));
     const pts: [number, number, number][] = [];
     for (let i = 0; i <= n; i++) {
       const a = from + ((to - from) * i) / n;
@@ -308,12 +480,15 @@ export class Bulbs {
     this.line(m, pts, colors, { gap });
   }
 
-  points() {
+  geometry() {
     const g = new THREE.BufferGeometry();
     g.setAttribute("position", new THREE.Float32BufferAttribute(this.pos, 3));
     g.setAttribute("color", new THREE.Float32BufferAttribute(this.col, 3));
     g.setAttribute("data", new THREE.Float32BufferAttribute(this.data, 3));
-    return new THREE.Points(g, bulbMaterial());
+    return g;
+  }
+  points() {
+    return new THREE.Points(this.geometry(), bulbMaterial());
   }
 }
 
@@ -328,30 +503,85 @@ export function bulbMaterial() {
       attribute vec3 data;
       uniform float uTime, uWave, uScale, uTwinkle;
       varying vec3 vColor;
-      varying float vOn;
+      varying float vOn, vPx;
       void main() {
         vec4 mv = modelViewMatrix * vec4(position, 1.0);
         gl_Position = projectionMatrix * mv;
         float age = uWave - data.y;
         float lit = smoothstep(0.0, 1.5, age);
         float flash = lit * (1.0 - smoothstep(1.5, 12.0, age)) * .9;
-        float tw = 1.0 - uTwinkle * .38 * (0.5 + 0.5 * sin(uTime * 2.6 + data.z * 3.0));
-        vOn = lit * (tw + flash) * smoothstep(170.0, 90.0, -mv.z);
+        float tw = 1.0 - uTwinkle * .4 * (0.5 + 0.5 * sin(uTime * 2.6 + data.z * 3.0));
+        vOn = lit * (tw + flash) * smoothstep(320.0, 150.0, -mv.z);
         vColor = color;
         float s = data.x * uScale / max(-mv.z, .1);
-        vOn *= min(1.0, s / 2.5 + .25);
-        gl_PointSize = lit > 0.0 ? clamp(s, 2.5, 90.0) : 0.0;
+        vOn *= min(1.0, s / 3.0 + .2);
+        vPx = clamp(s, 2.5, 220.0);
+        gl_PointSize = lit > 0.0 ? vPx : 0.0;
+      }`,
+    fragmentShader: /* glsl */ `
+      varying vec3 vColor;
+      varying float vOn, vPx;
+      void main() {
+        float d = length(gl_PointCoord - .5) * 2.0;
+        if (d > 1.0) discard;
+        // A hard little bulb, exactly one pixel soft at the edge, in a faint halo.
+        float aa = 2.0 / vPx;
+        float core = 1.0 - smoothstep(.27 - aa, .27 + aa, d);
+        float hot = 1.0 - smoothstep(0.0, .2, d);
+        float halo = pow(1.0 - d, 3.0) * .42;
+        gl_FragColor = vec4(vColor * (halo + core * .95) + vec3(1.0, .92, .8) * hot * .5, 1.0) * vOn;
+        #include <colorspace_fragment>
+      }`,
+  });
+}
+
+/**
+ * Reflections, without rendering the street twice. The bulbs are drawn upside
+ * down below the road, and only where the road is in front of them. The road
+ * goes first and the houses after, so houses cover what they should.
+ */
+export function reflectionMaterial() {
+  const m = new THREE.ShaderMaterial({
+    uniforms,
+    transparent: false,
+    depthWrite: false,
+    depthFunc: THREE.GreaterDepth,
+    blending: THREE.AdditiveBlending,
+    vertexShader: /* glsl */ `
+      attribute vec3 color;
+      attribute vec3 data;
+      uniform float uWave, uScale;
+      varying vec3 vColor;
+      varying float vOn;
+      varying vec2 vHit;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        float up = w.y;
+        w.y = -w.y;
+        vec4 mv = viewMatrix * w;
+        gl_Position = projectionMatrix * mv;
+        float t = cameraPosition.y / max(cameraPosition.y + up, .01);
+        vHit = mix(cameraPosition.xz, w.xz, t);
+        vOn = smoothstep(0.0, 1.5, uWave - data.y) * smoothstep(130.0, 40.0, -mv.z) / (1.0 + up * .3) * min(1.0, data.x * data.x * 7.0);
+        vColor = color;
+        float s = data.x * uScale / max(-mv.z, .1);
+        // Up close a reflection is as wide as a hand, and mostly blur.
+        vOn /= 1.0 + 9.0 * s / uScale * (1.0 + up * .4);
+        gl_PointSize = vOn > 0.0 ? clamp(s * (4.0 + up * .5), 6.0, 260.0) : 0.0;
       }`,
     fragmentShader: /* glsl */ `
       varying vec3 vColor;
       varying float vOn;
+      varying vec2 vHit;
       void main() {
-        float d = length(gl_PointCoord - .5) * 2.0;
+        vec2 q = (gl_PointCoord - .5) * 2.0;
+        q.x += sin(q.y * 5.0 + vHit.x * 3.0) * .012;
+        float d = length(q * vec2(4.2, 1.0));
         if (d > 1.0) discard;
-        float halo = pow(1.0 - d, 2.4) * .7;
-        float core = smoothstep(.36, .16, d);
-        gl_FragColor = vec4(vColor * halo + mix(vColor, vec3(1.0), .22) * core, 1.0) * vOn;
+        float wet = .22 + .78 * smoothstep(-.3, .6, sin(vHit.x * .9 + sin(vHit.y * 1.3)) * sin(vHit.y * 1.1));
+        gl_FragColor = vec4(vColor * pow(1.0 - d, 2.0) * vOn * wet * .4, 1.0);
         #include <colorspace_fragment>
       }`,
   });
+  return m;
 }

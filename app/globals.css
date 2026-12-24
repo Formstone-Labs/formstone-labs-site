@@ -438,9 +438,23 @@ body {
   border-radius: 8px;
 }
 .map text {
-  font-size: 9.5px;
+  font-size: 150px;
   font-weight: 700;
   fill: var(--ink);
+  stroke: #fffaf0;
+  stroke-width: 46px;
+  stroke-linejoin: round;
+  paint-order: stroke;
+}
+@media (max-width: 559px) {
+  .map text {
+    font-size: 230px;
+    stroke-width: 64px;
+  }
+}
+.credit {
+  margin-top: 0.5rem;
+  font-size: 0.875rem;
 }
 .stops {
   display: grid;
